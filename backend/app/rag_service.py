@@ -19,11 +19,6 @@ try:
 except ImportError:
     chromadb = None
 
-try:
-    from langchain.chains.combine_documents import create_stuff_documents_chain
-except ImportError:
-    from langchain_classic.chains.combine_documents import create_stuff_documents_chain
-
 from app.pdf_processor import DocumentProcessor
 from app.db import (
     get_all_documents_db,
@@ -935,12 +930,13 @@ class LangChainRAGStore:
                 ("human", "{input}")
             ])
 
-            combine_docs_chain = create_stuff_documents_chain(llm, prompt)
+            rag_chain = prompt | llm
+            context_text = "\n\n".join(doc.page_content for doc in relevant_docs)
 
             try:
                 # Pass resolved query so the model clearly interprets 'here' as 'in this document'
-                res_answer = combine_docs_chain.invoke({
-                    "context": relevant_docs,
+                res_answer = rag_chain.invoke({
+                    "context": context_text,
                     "input": resolved_search_query
                 })
                 answer_text = res_answer.content if hasattr(res_answer, 'content') else str(res_answer)
