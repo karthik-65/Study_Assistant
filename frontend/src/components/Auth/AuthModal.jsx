@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { X, Eye, EyeOff, LogIn, UserPlus, AlertCircle, Loader2, User, Lock, Mail } from 'lucide-react';
+import { X, Eye, EyeOff, LogIn, UserPlus, AlertCircle, CheckCircle2, Loader2, User, Lock, Mail } from 'lucide-react';
 import { loginUser, registerUser } from '../../services/api';
 
 export default function AuthModal({ isOpen, onClose, onAuthSuccess, initialMode = 'login' }) {
@@ -12,6 +12,7 @@ export default function AuthModal({ isOpen, onClose, onAuthSuccess, initialMode 
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [successMsg, setSuccessMsg] = useState('');
 
   const resetFormFields = () => {
     setIdentifier('');
@@ -21,6 +22,7 @@ export default function AuthModal({ isOpen, onClose, onAuthSuccess, initialMode 
     setConfirmPassword('');
     setShowPassword(false);
     setErrorMsg('');
+    setSuccessMsg('');
   };
 
   // Sync mode and clear fields when modal opens or initialMode changes
@@ -85,16 +87,18 @@ export default function AuthModal({ isOpen, onClose, onAuthSuccess, initialMode 
 
       setIsLoading(true);
       try {
-        const res = await registerUser({
-          username: username.trim(),
+        const registeredUsername = username.trim();
+        await registerUser({
+          username: registeredUsername,
           email: email.trim().toLowerCase(),
           password
         });
-        if (res.user) {
-          resetFormFields();
-          onAuthSuccess(res.user);
-          onClose();
-        }
+        
+        // After registration: switch to login view, pre-fill identifier, and prompt user to login
+        resetFormFields();
+        setIdentifier(registeredUsername);
+        setMode('login');
+        setSuccessMsg('Account created successfully! Please log in with your credentials.');
       } catch (err) {
         setErrorMsg(err.message || 'Account creation failed. Please try again.');
       } finally {
@@ -275,6 +279,25 @@ export default function AuthModal({ isOpen, onClose, onAuthSuccess, initialMode 
             flexDirection: 'column',
             gap: '1.1rem'
           }}>
+            {/* Success Message Toast */}
+            {successMsg && (
+              <div style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '10px',
+                padding: '0.75rem 1rem',
+                borderRadius: '12px',
+                backgroundColor: 'rgba(34, 197, 94, 0.12)',
+                border: '1px solid rgba(34, 197, 94, 0.35)',
+                color: '#22c55e',
+                fontSize: '0.84rem',
+                animation: 'fadeIn 0.2s ease-out'
+              }}>
+                <CheckCircle2 style={{ width: 18, height: 18, flexShrink: 0 }} />
+                <span>{successMsg}</span>
+              </div>
+            )}
+
             {/* Error Message Toast */}
             {errorMsg && (
               <div style={{
@@ -317,7 +340,7 @@ export default function AuthModal({ isOpen, onClose, onAuthSuccess, initialMode 
                       value={identifier}
                       onChange={(e) => setIdentifier(e.target.value)}
                       placeholder="e.g. student or student@university.edu"
-                      autoFocus
+                      autoFocus={!successMsg}
                       required
                       style={{
                         background: 'transparent',
@@ -353,6 +376,7 @@ export default function AuthModal({ isOpen, onClose, onAuthSuccess, initialMode 
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="Enter your password"
                       autoComplete="current-password"
+                      autoFocus={Boolean(successMsg)}
                       spellCheck="false"
                       required
                       style={{

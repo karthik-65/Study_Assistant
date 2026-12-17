@@ -8,7 +8,6 @@ from app.db import (
     init_db,
     save_document_db,
     get_all_documents_db,
-    delete_document_db,
     save_message_db,
     get_messages_db,
     clear_messages_db,
@@ -18,7 +17,9 @@ from app.db import (
     create_user_db,
     get_user_by_email_db,
     get_user_by_username_db,
-    get_user_by_id_db
+    get_user_by_id_db,
+    test_connection,
+    get_db_info
 )
 from app.auth import (
     hash_password,
@@ -28,7 +29,7 @@ from app.auth import (
     get_current_user_required
 )
 
-app = FastAPI(title="Study Assistant LangChain RAG Backend API with MySQL & Auth", version="3.1.0")
+app = FastAPI(title="Study Assistant LangChain RAG Backend API with MongoDB & Auth", version="3.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -106,7 +107,7 @@ def register(req: RegisterRequest):
     if get_user_by_username_db(username):
         raise HTTPException(status_code=400, detail="Username is already taken")
 
-    # Hash password and store in MySQL
+    # Hash password and store in MongoDB
     pwd_hash = hash_password(password)
     user = create_user_db(username, email, pwd_hash)
     if not user:
@@ -157,7 +158,7 @@ def login(req: LoginRequest):
 
 @app.get("/api/auth/me")
 def get_current_user_profile(user_payload: Dict[str, Any] = Depends(get_current_user_required)):
-    user_id = int(user_payload["sub"])
+    user_id = str(user_payload["sub"])
     user = get_user_by_id_db(user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
@@ -175,11 +176,30 @@ def get_current_user_profile(user_payload: Dict[str, Any] = Depends(get_current_
 
 @app.get("/")
 def read_root():
+    info = get_db_info()
     return {
-        "message": "AI Study Assistant LangChain RAG API with MySQL & Auth",
-        "framework": "LangChain + FastAPI + Google Gemini + MySQL",
+        "message": "AI Study Assistant LangChain RAG API with MongoDB & Auth",
+        "framework": "LangChain + FastAPI + Google Gemini + MongoDB",
         "status": "running",
+        "database_environment": info["mode"],
+        "database_host": info["host"],
         "docs_count": len(rag_store.get_documents())
+    }
+
+@app.get("/api/db/status")
+def database_status():
+    """Returns database connection status, environment mode (local vs cloud), latency, and metadata."""
+    return test_connection()
+
+@app.get("/api/health")
+def health_check():
+    """Healthcheck endpoint for monitoring."""
+    info = get_db_info()
+    return {
+        "status": "healthy",
+        "app": "AI Study Assistant Backend",
+        "db_mode": info["mode"],
+        "db_host": info["host"]
     }
 
 @app.post("/api/upload")
@@ -189,7 +209,7 @@ async def upload_document(
     user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)
 ):
     try:
-        user_id = int(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+        user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
         content = await file.read()
         filename = file.filename
         if filename.endswith(".pdf"):
@@ -200,9 +220,9 @@ async def upload_document(
             docs = processor.process_raw_text(text, filename, subject)
             total_pages = 1
 
-        rag_store.add_documents(filename, subject, total_pages, docs)
+        rag_store.add_documents(filename, subject, total_pages, docs, user_id=user_id)
 
-        # Save to MySQL Database
+        # Save to MongoDB Database
         chunk_dicts = [
             {
                 "text": d.page_content,
@@ -224,13 +244,15 @@ async def upload_document(
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/query")
-def query_rag(req: QueryRequest):
+def query_rag(req: QueryRequest, user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
+    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
     result = rag_store.run_langchain_rag_chain(
         query=req.query,
         subject_filter=req.subject,
         filename_filter=req.filename,
         allow_general=req.allow_general or False,
-        chat_history=req.chat_history or []
+        chat_history=req.chat_history or [],
+        user_id=user_id
     )
 
     return {
@@ -238,62 +260,70 @@ def query_rag(req: QueryRequest):
         "answerText": result["answerText"],
         "sources": result["sources"],
         "consentRequired": result.get("consentRequired", False),
+        "notFoundInDoc": result.get("notFoundInDoc", False),
         "retrieved_docs_count": result.get("retrieved_docs_count", 0)
     }
 
 @app.get("/api/documents")
 def get_documents(user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = int(user_payload["sub"]) if user_payload and "sub" in user_payload else None
-    mysql_docs = get_all_documents_db(user_id=user_id)
-    # If MySQL returns records, sync/return them
-    if mysql_docs:
-        return {"documents": mysql_docs}
+    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+    db_docs = get_all_documents_db(user_id=user_id)
+    # If MongoDB returns records, sync/return them
+    if db_docs:
+        return {"documents": db_docs}
     return {"documents": rag_store.get_documents()}
 
 @app.delete("/api/documents/{filename:path}")
 def delete_document(filename: str, user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = int(user_payload["sub"]) if user_payload and "sub" in user_payload else None
-    delete_document_db(filename, user_id=user_id)
-    rag_store.delete_document(filename)
+    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+    rag_store.delete_document(filename, user_id=user_id)
     return {"status": "success"}
 
+@app.post("/api/vector_store/rebuild")
+def rebuild_vector_index(user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
+    """Rebuilds ChromaDB vector index from durable MongoDB source of truth."""
+    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+    count = rag_store.rebuild_index_from_db(user_id=user_id)
+    return {"status": "success", "indexed_chunks": count}
+
 @app.get("/api/chunks")
-def get_chunks(filename: str):
-    return {"chunks": rag_store.get_chunks_for_document(filename)}
+def get_chunks(filename: str, user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
+    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+    return {"chunks": rag_store.get_chunks_for_document(filename, user_id=user_id)}
 
 @app.get("/api/history")
 def get_history(doc_key: str = "all", user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = int(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
     messages = get_messages_db(doc_key, user_id=user_id)
     return {"doc_key": doc_key, "messages": messages}
 
 @app.post("/api/history")
 def save_history_msg(req: SaveMessageRequest, user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = int(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
     save_message_db(req.id, req.doc_key, req.sender, req.text, req.sources, req.type, req.fileData, user_id=user_id)
     return {"status": "success"}
 
 @app.post("/api/history/clear")
 def clear_history(req: ClearHistoryRequest, user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = int(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
     clear_messages_db(req.doc_key, user_id=user_id)
     return {"status": "success"}
 
 @app.get("/api/open_chats")
 def get_open_chats(user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = int(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
     sessions = get_open_chat_sessions_db(user_id=user_id)
     return {"sessions": sessions}
 
 @app.post("/api/open_chats")
 def save_open_chat(req: OpenChatSessionRequest, user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = int(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
     save_open_chat_session_db(req.session_id, req.title, user_id=user_id)
     return {"status": "success"}
 
 @app.delete("/api/open_chats/{session_id}")
 def delete_open_chat(session_id: str, user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = int(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
     delete_open_chat_session_db(session_id, user_id=user_id)
     return {"status": "success"}
 

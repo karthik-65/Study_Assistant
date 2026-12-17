@@ -1,0 +1,40 @@
+services:
+  # FastAPI Python RAG Backend (Connected to Cloud MongoDB / MongoDB Atlas)
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: study_assistant_backend
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - ./backend/.env.cloud
+    environment:
+      - RUNNING_IN_DOCKER=1
+    volumes:
+      - chroma_data:/app/chroma_db
+    networks:
+      - app-network
+
+  # React + Vite Frontend (served via Nginx)
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: study_assistant_frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+    networks:
+      - app-network
+
+volumes:
+  chroma_data:
+    driver: local
+
+networks:
+  app-network:
+    driver: bridge

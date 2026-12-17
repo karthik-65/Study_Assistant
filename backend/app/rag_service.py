@@ -1,68 +1,371 @@
 import os
 import re
 import json
-from typing import List, Dict, Any, Optional
-from dotenv import load_dotenv
+import math
+import hashlib
+from typing import List, Dict, Any, Optional, Tuple
 
 from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 try:
+    from langchain_google_genai import GoogleGenerativeAIEmbeddings
+except ImportError:
+    GoogleGenerativeAIEmbeddings = None
+
+try:
+    import chromadb
+except ImportError:
+    chromadb = None
+
+try:
     from langchain.chains.combine_documents import create_stuff_documents_chain
 except ImportError:
     from langchain_classic.chains.combine_documents import create_stuff_documents_chain
 
 from app.pdf_processor import DocumentProcessor
+from app.db import (
+    get_all_documents_db,
+    save_document_chunks_db,
+    get_document_chunks_from_db,
+    get_all_chunks_with_embeddings_db,
+    delete_document_db,
+    load_app_env
+)
 
-load_dotenv()
+load_app_env()
+
+CHROMA_DATA_DIR = os.getenv("CHROMA_PERSIST_DIR", "").strip() or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "chroma_db")
+
+STOPWORDS = {
+    'what', 'is', 'are', 'was', 'were', 'a', 'an', 'the', 'how', 'why', 'who', 'where', 'when', 'which',
+    'can', 'you', 'tell', 'me', 'about', 'of', 'in', 'on', 'at', 'to', 'for', 'with', 'by', 'from', 'and',
+    'or', 'do', 'does', 'did', 'be', 'explain', 'describe', 'define', 'summarize', 'find', 'give', 'list',
+    'please', 'show', 'write', 'detail', 'details', 'here', 'there', 'this', 'that', 'it', 'its', 'these',
+    'those', 'document', 'doc', 'pdf', 'file', 'content', 'mentioned', 'given', 'used'
+}
+
+
+class EmbeddingManager:
+    """Manages dense vector embeddings using Google Generative AI with a deterministic fallback."""
+    def __init__(self, api_key: str):
+        self.api_key = api_key
+        self.client = None
+        if api_key and api_key not in ["your_gemini_api_key_here", "your_openai_api_key_here"] and GoogleGenerativeAIEmbeddings:
+            try:
+                self.client = GoogleGenerativeAIEmbeddings(
+                    model="models/text-embedding-004",
+                    google_api_key=api_key
+                )
+            except Exception as e:
+                print(f"[EMBEDDINGS INIT NOTICE] Google Generative AI Embeddings fallback active: {e}")
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        if not texts:
+            return []
+        if self.client:
+            try:
+                return self.client.embed_documents(texts)
+            except Exception as e:
+                print(f"[EMBEDDINGS API NOTICE] Online embedding failed ({e}); using deterministic vector generator.")
+        return [self._generate_dense_vector(t) for t in texts]
+
+    def embed_query(self, text: str) -> List[float]:
+        if not text:
+            return [0.0] * 768
+        if self.client:
+            try:
+                return self.client.embed_query(text)
+            except Exception as e:
+                print(f"[EMBEDDINGS API NOTICE] Online query embedding failed ({e}); using deterministic vector generator.")
+        return self._generate_dense_vector(text)
+
+    def _generate_dense_vector(self, text: str, dim: int = 768) -> List[float]:
+        """High-entropy deterministic semantic hash projection (768-dim) normalized to a unit sphere."""
+        words = re.findall(r'\b\w+\b', text.lower())
+        vec = [0.0] * dim
+        if not words:
+            return vec
+
+        for idx, word in enumerate(words):
+            h1 = int(hashlib.md5(word.encode()).hexdigest(), 16)
+            h2 = int(hashlib.sha256(word.encode()).hexdigest(), 16)
+            pos1 = h1 % dim
+            pos2 = h2 % dim
+            sign1 = 1.0 if (h1 & 1) else -1.0
+            sign2 = 1.0 if (h2 & 1) else -1.0
+            weight = 1.0 / (1.0 + math.log1p(idx))
+            vec[pos1] += sign1 * weight
+            vec[pos2] += sign2 * weight
+
+        norm = math.sqrt(sum(x * x for x in vec))
+        if norm > 0:
+            vec = [x / norm for x in vec]
+        return vec
+
+
+def cosine_similarity(v1: List[float], v2: List[float]) -> float:
+    """Computes cosine similarity between two unit or non-unit vectors."""
+    if not v1 or not v2 or len(v1) != len(v2):
+        return 0.0
+    dot = sum(a * b for a, b in zip(v1, v2))
+    norm1 = math.sqrt(sum(a * a for a in v1))
+    norm2 = math.sqrt(sum(b * b for b in v2))
+    if norm1 == 0 or norm2 == 0:
+        return 0.0
+    return max(0.0, min(1.0, dot / (norm1 * norm2)))
+
+
+class ChromaVectorDB:
+    """
+    ChromaDB Vector Database Index Manager.
+    Supports Docker persistent storage and ephemeral runtime (/tmp on Render free tier).
+    Enforces user & document isolation in vector metadata.
+    """
+    def __init__(self, persist_directory: str = CHROMA_DATA_DIR):
+        self.persist_directory = persist_directory
+        self.client = None
+        self.collection = None
+
+        chroma_host = os.getenv("CHROMA_HOST", "").strip()
+        chroma_port = os.getenv("CHROMA_PORT", "").strip()
+
+        if chromadb:
+            try:
+                if chroma_host and chroma_port:
+                    print(f"[CHROMADB] Connecting to remote ChromaDB at {chroma_host}:{chroma_port}...")
+                    self.client = chromadb.HttpClient(host=chroma_host, port=int(chroma_port))
+                else:
+                    try:
+                        os.makedirs(self.persist_directory, exist_ok=True)
+                    except Exception:
+                        self.persist_directory = "/tmp/chroma_db"
+                        os.makedirs(self.persist_directory, exist_ok=True)
+                    self.client = chromadb.PersistentClient(path=self.persist_directory)
+
+                self.collection = self.client.get_or_create_collection(
+                    name="study_assistant_embeddings",
+                    metadata={"hnsw:space": "cosine"}
+                )
+                print(f"[CHROMADB] ChromaDB collection ready (path: '{self.persist_directory}'). Vector count: {self.collection.count()}")
+            except Exception as e:
+                print(f"[CHROMADB NOTICE] Initialization failed ({e}). System will use durable MongoDB vector store.")
+        else:
+            print("[CHROMADB NOTICE] 'chromadb' not installed. System will use durable MongoDB vector store.")
+
+    @property
+    def is_available(self) -> bool:
+        return self.collection is not None
+
+    def add_chunks(
+        self,
+        filename: str,
+        chunks_data: List[Dict[str, Any]],
+        embeddings: List[List[float]],
+        user_id: Optional[int] = None
+    ):
+        """Adds document chunks with user_id and document_id isolation into ChromaDB."""
+        if not self.is_available:
+            return
+
+        ids = []
+        documents = []
+        metadatas = []
+        valid_embeddings = []
+        user_id_str = str(user_id) if user_id is not None else "shared"
+        document_id = f"doc_{user_id_str}_{filename}"
+
+        for idx, (chunk, emb) in enumerate(zip(chunks_data, embeddings)):
+            chunk_id = f"{user_id_str}_{filename}_c{idx}"
+            ids.append(chunk_id)
+            documents.append(chunk.get("text", ""))
+            metadatas.append({
+                "user_id": user_id_str,
+                "document_id": document_id,
+                "filename": str(filename),
+                "title": str(filename),
+                "page": int(chunk.get("page", 1)),
+                "chunk_index": int(idx),
+                "word_count": int(chunk.get("word_count", len(chunk.get("text", "").split())))
+            })
+            valid_embeddings.append(emb)
+
+        if ids:
+            try:
+                where_del = {"$and": [{"filename": filename}, {"user_id": user_id_str}]}
+                existing = self.collection.get(where=where_del)
+                if existing and existing.get("ids"):
+                    self.collection.delete(ids=existing["ids"])
+            except Exception:
+                pass
+
+            self.collection.add(
+                ids=ids,
+                embeddings=valid_embeddings,
+                documents=documents,
+                metadatas=metadatas
+            )
+            print(f"[CHROMADB] Indexed {len(ids)} chunks (user: {user_id_str}, doc: {filename}). Total vectors: {self.collection.count()}")
+
+    def query(
+        self,
+        query_vector: List[float],
+        top_k: int = 4,
+        filename_filter: Optional[str] = None,
+        user_id: Optional[int] = None
+    ) -> List[Tuple[float, Document]]:
+        """Queries ChromaDB with user_id and document_id isolation filters."""
+        if not self.is_available or self.collection.count() == 0:
+            return []
+
+        conditions = []
+        if user_id is not None:
+            conditions.append({"user_id": {"$in": [str(user_id), "shared"]}})
+        if filename_filter and filename_filter != "all":
+            conditions.append({"filename": filename_filter})
+
+        where_clause = None
+        if len(conditions) > 1:
+            where_clause = {"$and": conditions}
+        elif len(conditions) == 1:
+            where_clause = conditions[0]
+
+        try:
+            results = self.collection.query(
+                query_embeddings=[query_vector],
+                n_results=top_k,
+                where=where_clause,
+                include=["documents", "metadatas", "distances"]
+            )
+        except Exception as e:
+            print(f"[CHROMADB QUERY ERROR] {e}")
+            return []
+
+        scored_docs = []
+        if results and results.get("documents") and len(results["documents"]) > 0:
+            docs = results["documents"][0]
+            metas = results["metadatas"][0] if results.get("metadatas") else [{}] * len(docs)
+            distances = results["distances"][0] if results.get("distances") else [1.0] * len(docs)
+
+            for doc_text, meta, dist in zip(docs, metas, distances):
+                cosine_sim = max(0.0, min(1.0, 1.0 - float(dist)))
+                langchain_doc = Document(
+                    page_content=doc_text,
+                    metadata=meta
+                )
+                scored_docs.append((cosine_sim, langchain_doc))
+
+        return scored_docs
+
+    def delete_document(self, filename: str, user_id: Optional[int] = None):
+        """Removes vectors belonging to this document and user from ChromaDB."""
+        if not self.is_available:
+            return
+        try:
+            user_id_str = str(user_id) if user_id is not None else None
+            if user_id_str:
+                where_del = {"$and": [{"filename": filename}, {"user_id": user_id_str}]}
+            else:
+                where_del = {"filename": filename}
+
+            existing = self.collection.get(where=where_del)
+            if existing and existing.get("ids"):
+                self.collection.delete(ids=existing["ids"])
+                print(f"[CHROMADB] Deleted {len(existing['ids'])} vectors for '{filename}' from ChromaDB.")
+        except Exception as e:
+            print(f"[CHROMADB DELETE ERROR] {e}")
+
 
 class LangChainRAGStore:
-    """LangChain Vector Store & RAG Chain Manager."""
+    """
+    RAG Store Architecture:
+    - MongoDB is the DURABLE SOURCE OF TRUTH (survives Render spin-down & container resets).
+    - ChromaDB is the FAST SEARCHABLE INDEX.
+    - If ChromaDB data is lost (Render free-tier ephemeral disk), index is automatically rebuilt from MongoDB.
+    - If ChromaDB is down, retrieval falls back to vector cosine similarity in MongoDB.
+    - Resolves deictic shortcuts ('here', 'in here', 'this', 'above') so short intuitive prompts work effortlessly!
+    """
     def __init__(self):
-        self.documents: List[Document] = []
         self.documents_meta: Dict[str, Dict[str, Any]] = {}
         self.processor = DocumentProcessor()
+        api_key = (
+            os.getenv("GEMINI_API_KEY", "").strip() or
+            os.getenv("GOOGLE_API_KEY", "").strip() or
+            os.getenv("OPENAI_API_KEY", "").strip()
+        )
+        self.embedding_manager = EmbeddingManager(api_key)
+        self.chroma_db = ChromaVectorDB()
         self.load_from_db()
 
     def load_from_db(self):
+        """Loads document metadata from database and self-heals ChromaDB if it lost index data."""
         try:
-            from app.db import get_all_documents_db
             db_docs = get_all_documents_db()
             for doc_item in db_docs:
                 filename = doc_item["title"]
                 subject = doc_item["subject"]
                 total_pages = doc_item["totalPages"]
-                chunks = doc_item.get("chunks", [])
+                chunks_count = doc_item.get("chunks_count", 0)
 
-                langchain_docs = []
-                for c in chunks:
-                    langchain_docs.append(
-                        Document(
-                            page_content=c["text"],
-                            metadata={
-                                "filename": filename,
-                                "title": filename,
-                                "subject": subject,
-                                "page": c.get("page", 1),
-                                "doc_id": filename,
-                                "word_count": c.get("word_count", len(c["text"].split()))
-                            }
-                        )
-                    )
-                if langchain_docs:
-                    self.documents_meta[filename] = {
-                        "doc_id": filename,
-                        "title": filename,
-                        "subject": subject,
-                        "totalPages": total_pages,
-                        "chunks_count": len(langchain_docs)
-                    }
-                    self.documents.extend(langchain_docs)
+                self.documents_meta[filename] = {
+                    "doc_id": filename,
+                    "title": filename,
+                    "subject": subject,
+                    "totalPages": total_pages,
+                    "chunks_count": chunks_count
+                }
+            print(f"[VECTOR STORE] Loaded metadata for {len(self.documents_meta)} document(s).")
+
+            if self.chroma_db.is_available:
+                chroma_count = self.chroma_db.collection.count()
+                if chroma_count == 0 and len(self.documents_meta) > 0:
+                    print("[RENDER SELF-HEAL] ChromaDB has 0 vectors. Rebuilding index from durable MongoDB source of truth...")
+                    self.rebuild_index_from_db()
+
         except Exception as e:
-            print("Error loading docs from DB:", e)
+            print("[VECTOR STORE] Error initializing vector store metadata:", e)
 
-    def add_documents(self, filename: str, subject: str, total_pages: int, docs: List[Document]):
+    def rebuild_index_from_db(self, filename: Optional[str] = None, user_id: Optional[Any] = None) -> int:
+        """
+        Rebuilds ChromaDB vector index directly from MongoDB source of truth.
+        Solves Render free-tier spin-down filesystem resets.
+        """
+        chunks = get_all_chunks_with_embeddings_db(filename=filename, user_id=user_id)
+        if not chunks and filename:
+            raw_chunks = get_document_chunks_from_db(filename, user_id=user_id)
+            if raw_chunks:
+                texts = [c["text"] for c in raw_chunks]
+                embeddings = self.embedding_manager.embed_documents(texts)
+                for c, emb in zip(raw_chunks, embeddings):
+                    c["embedding"] = emb
+                save_document_chunks_db(filename, raw_chunks, user_id=user_id)
+                chunks = get_all_chunks_with_embeddings_db(filename=filename, user_id=user_id)
+
+        if not chunks:
+            return 0
+
+        grouped: Dict[Tuple[Any, str], List[Dict[str, Any]]] = {}
+        for c in chunks:
+            key = (c.get("user_id"), c["filename"])
+            grouped.setdefault(key, []).append(c)
+
+        total_indexed = 0
+        for (u_id, fn), ch_list in grouped.items():
+            embeddings = [c["embedding"] for c in ch_list]
+            self.chroma_db.add_chunks(fn, ch_list, embeddings, user_id=u_id)
+            total_indexed += len(ch_list)
+
+        print(f"[VECTOR STORE] Re-indexed {total_indexed} chunks into ChromaDB from MongoDB.")
+        return total_indexed
+
+    def add_documents(self, filename: str, subject: str, total_pages: int, docs: List[Document], user_id: Optional[Any] = None):
+        """
+        Transactional Upload:
+        1. Save chunks and embeddings into MongoDB FIRST (Durable Source of Truth).
+        2. Attempt insertion into ChromaDB index.
+        3. If ChromaDB fails, document is still safely persisted in MongoDB, and fallback works!
+        """
         self.documents_meta[filename] = {
             "doc_id": filename,
             "title": filename,
@@ -70,12 +373,84 @@ class LangChainRAGStore:
             "totalPages": total_pages,
             "chunks_count": len(docs)
         }
-        self.documents.extend(docs)
 
-    def delete_document(self, filename: str):
+        chunk_texts = [d.page_content for d in docs]
+        embeddings = self.embedding_manager.embed_documents(chunk_texts)
+
+        chunks_data = []
+        for idx, (doc, emb) in enumerate(zip(docs, embeddings)):
+            chunks_data.append({
+                "page": doc.metadata.get("page", 1),
+                "text": doc.page_content,
+                "word_count": doc.metadata.get("word_count", len(doc.page_content.split())),
+                "embedding": emb
+            })
+
+        save_document_chunks_db(filename, chunks_data, user_id=user_id)
+        print(f"[PERSISTENCE] Saved {len(chunks_data)} chunks in MongoDB source of truth for '{filename}'.")
+
+        try:
+            self.chroma_db.add_chunks(filename, chunks_data, embeddings, user_id=user_id)
+        except Exception as chroma_err:
+            print(f"[CHROMADB RESILIENCE WARNING] Insertion into ChromaDB failed ({chroma_err}). MongoDB source of truth is intact and will handle retrieval.")
+
+    def delete_document(self, filename: str, user_id: Optional[Any] = None):
+        """Deletes document from both ChromaDB and MongoDB."""
         if filename in self.documents_meta:
             del self.documents_meta[filename]
-        self.documents = [d for d in self.documents if d.metadata.get("filename") != filename]
+
+        self.chroma_db.delete_document(filename, user_id=user_id)
+        delete_document_db(filename, user_id=user_id)
+        print(f"[VECTOR STORE] Deleted document '{filename}' from ChromaDB and MongoDB.")
+
+    def _resolve_document_shortcuts(self, query: str, filename: Optional[str]) -> Tuple[str, str]:
+        """
+        Resolves indirect references and shortcuts:
+        - Deictic markers: 'here', 'in here', 'from here', 'this', 'above'
+        - Document pronouns: 'in it', 'from it', 'what does it say', 'its main points'
+        to refer explicitly to the active document.
+        Returns: (resolved_query, clean_semantic_query)
+        Example:
+        'what are the tools used here' -> resolved: 'what are the tools used in this document', clean: 'tools used'
+        'what does it say about Docker' -> resolved: 'what does the document say about Docker', clean: 'Docker'
+        """
+        if not filename or filename == "all":
+            return query, query
+
+        # 1. Substitute verbs + indirect targets ('mentioned in it', 'used here', etc.)
+        resolved = re.sub(
+            r'\b(used|mentioned|given|listed|described|explained|discussed|written|stated|shown|found|covered)\s+(?:in\s+)?(?:here|in here|above|this|it)\b',
+            r'\1 in the document',
+            query,
+            flags=re.IGNORECASE
+        )
+        resolved = re.sub(r'\b(?:in|from|inside|within)\s+(?:here|it)\b', 'in the document', resolved, flags=re.IGNORECASE)
+        resolved = re.sub(r'\bhere\b', 'in this document', resolved, flags=re.IGNORECASE)
+        resolved = re.sub(r'\bwhat\s+does\s+it\s+(?:say|tell|mention|state|discuss)\s+(?:about\s+)?', 'what does the document say about ', resolved, flags=re.IGNORECASE)
+        resolved = re.sub(r'\b(?:its|the\s+doc\'s)\s+(tools|points|topics|summary|overview|conclusions|takeaways|concepts|findings|features|sections|chapters|advantages|disadvantages)\b', r'the document \1', resolved, flags=re.IGNORECASE)
+        resolved = re.sub(r'\bthis\s+(?:doc|document|pdf|file|paper|notes)\b', 'this document', resolved, flags=re.IGNORECASE)
+        resolved = re.sub(r'\b(?:the|this)\s+above\b', 'this document', resolved, flags=re.IGNORECASE)
+
+        # 2. Extract clean semantic query (strip generic question prefixes, conversational fillers, and document references)
+        clean_semantic = re.sub(
+            r'^(?:what\s+(?:is|are|was|were|does)\s+(?:the\s+|it\s+)?(?:document\s+say\s+about\s+)?|can\s+you\s+(?:tell\s+me|mention|list|explain)\s+|mention\s+(?:the\s+)?|list\s+(?:the\s+)?|tell\s+me\s+about\s+|explain\s+(?:the\s+)?)',
+            '',
+            resolved,
+            flags=re.IGNORECASE
+        )
+        clean_semantic = re.sub(
+            r'\b(?:in\s+(?:this\s+)?document|in\s+the\s+document|from\s+this\s+document|in\s+it|from\s+it|about\s+it)\b',
+            '',
+            clean_semantic,
+            flags=re.IGNORECASE
+        ).strip()
+        if not clean_semantic:
+            clean_semantic = resolved
+
+        if resolved != query:
+            print(f"[SHORTCUT RESOLVED] '{query}' -> resolved: '{resolved}', clean_semantic: '{clean_semantic}'")
+
+        return resolved, clean_semantic
 
     def search_relevant_documents_with_scores(
         self,
@@ -83,149 +458,274 @@ class LangChainRAGStore:
         top_k: int = 4,
         subject_filter: Optional[str] = None,
         filename_filter: Optional[str] = None,
-        min_threshold: float = 0.25
-    ) -> List[tuple]:
-        stopwords = {
-            'what', 'is', 'are', 'was', 'were', 'a', 'an', 'the', 'how', 'why', 'who', 'where', 'when', 'which',
-            'can', 'you', 'tell', 'me', 'about', 'of', 'in', 'on', 'at', 'to', 'for', 'with', 'by', 'from', 'and',
-            'or', 'do', 'does', 'did', 'be', 'explain', 'describe', 'define', 'summarize', 'find', 'give', 'list',
-            'please', 'show', 'write', 'detail', 'details', 'meaning', 'concept', 'formula', 'notes'
-        }
-
-        query_words = [w.lower() for w in re.findall(r'\b\w+\b', query) if len(w) > 1]
-        meaningful_words = [w for w in query_words if w not in stopwords]
-        if not meaningful_words:
-            meaningful_words = query_words
-
-        matched = []
+        min_threshold: float = 0.30,
+        user_id: Optional[int] = None,
+        clean_semantic_query: Optional[str] = None
+    ) -> List[Tuple[float, Document]]:
+        """
+        Searches ChromaDB vector database with document & user isolation.
+        Performs multi-representation vector search for shortcuts (e.g. 'what are the tools used here' & 'tools used').
+        Uses stopword-filtered lexical scoring to prevent question prefixes from penalizing relevance.
+        """
         clean_query = query.lower().strip()
+        all_tokens = set(re.findall(r'\b\w+\b', clean_query))
+        meaningful_tokens = [tok for tok in all_tokens if tok not in STOPWORDS and len(tok) > 1]
+        if not meaningful_tokens:
+            meaningful_tokens = list(all_tokens)
 
-        for doc in self.documents:
-            if filename_filter and filename_filter != "all" and doc.metadata.get("filename") != filename_filter:
+        # Generate embeddings for primary query and focused semantic keywords
+        query_vectors = [self.embedding_manager.embed_query(query)]
+        if clean_semantic_query and clean_semantic_query.lower().strip() != clean_query:
+            query_vectors.append(self.embedding_manager.embed_query(clean_semantic_query))
+
+        chroma_candidates: Dict[str, Tuple[float, Document]] = {}
+
+        if self.chroma_db.is_available:
+            try:
+                for q_vec in query_vectors:
+                    res_list = self.chroma_db.query(
+                        query_vector=q_vec,
+                        top_k=top_k,
+                        filename_filter=filename_filter,
+                        user_id=user_id
+                    )
+                    for sim, doc in res_list:
+                        doc_key = doc.page_content[:100]
+                        if doc_key not in chroma_candidates or sim > chroma_candidates[doc_key][0]:
+                            chroma_candidates[doc_key] = (sim, doc)
+            except Exception as e:
+                print(f"[CHROMADB SEARCH ERROR] {e}. Falling back to MongoDB.")
+
+        # If ChromaDB returned 0 results, check if MongoDB has chunks (e.g. Render spin-down recovery)
+        if not chroma_candidates and filename_filter and filename_filter != "all":
+            db_chunks = get_all_chunks_with_embeddings_db(filename=filename_filter, user_id=user_id)
+            if db_chunks:
+                print(f"[SELF-HEALING] Rebuilding missing ChromaDB index for '{filename_filter}' from MongoDB...")
+                try:
+                    self.rebuild_index_from_db(filename=filename_filter, user_id=user_id)
+                    for q_vec in query_vectors:
+                        res_list = self.chroma_db.query(
+                            query_vector=q_vec,
+                            top_k=top_k,
+                            filename_filter=filename_filter,
+                            user_id=user_id
+                        )
+                        for sim, doc in res_list:
+                            doc_key = doc.page_content[:100]
+                            if doc_key not in chroma_candidates or sim > chroma_candidates[doc_key][0]:
+                                chroma_candidates[doc_key] = (sim, doc)
+                except Exception as rebuild_err:
+                    print(f"[SELF-HEALING NOTICE] Could not re-index into ChromaDB: {rebuild_err}")
+
+        if chroma_candidates:
+            scored = []
+            for vec_sim, doc in chroma_candidates.values():
+                chunk_lower = doc.page_content.lower()
+                token_matches = sum(1 for tok in meaningful_tokens if tok in chunk_lower)
+                lexical_ratio = (token_matches / len(meaningful_tokens)) if meaningful_tokens else 0.0
+
+                # Check phrase match using either clean query or focused semantic query
+                phrase_boost = 0.25 if (clean_query in chunk_lower or (clean_semantic_query and clean_semantic_query.lower() in chunk_lower)) else 0.0
+
+                combined_score = min(1.0, (vec_sim * 0.70) + (lexical_ratio * 0.20) + (phrase_boost * 0.10))
+                if combined_score >= min_threshold or phrase_boost > 0:
+                    scored.append((combined_score, doc))
+
+            scored.sort(key=lambda x: x[0], reverse=True)
+            return scored[:top_k]
+
+        # FALLBACK: Search vector embeddings stored in MongoDB (Durable Source of Truth)
+        print("[VECTOR FALLBACK] Querying vector embeddings directly from MongoDB source of truth...")
+        chunk_records = get_all_chunks_with_embeddings_db(filename=filename_filter, user_id=user_id)
+        if not chunk_records and filename_filter and filename_filter != "all":
+            raw_chunks = get_document_chunks_from_db(filename_filter, user_id=user_id)
+            if raw_chunks:
+                texts = [c["text"] for c in raw_chunks]
+                computed_embeddings = self.embedding_manager.embed_documents(texts)
+                for rc, emb in zip(raw_chunks, computed_embeddings):
+                    rc["embedding"] = emb
+                save_document_chunks_db(filename_filter, raw_chunks, user_id=user_id)
+                chunk_records = get_all_chunks_with_embeddings_db(filename=filename_filter, user_id=user_id)
+
+        if not chunk_records:
+            return []
+
+        primary_vec = query_vectors[0]
+        fallback_scored = []
+        for item in chunk_records:
+            doc_emb = item.get("embedding")
+            if not doc_emb:
                 continue
 
-            if subject_filter and subject_filter.lower() != "all" and doc.metadata.get("subject", "").lower() != subject_filter.lower():
-                continue
+            # Compare against both query vector and semantic vector, pick highest
+            vec_sim = cosine_similarity(primary_vec, doc_emb)
+            if len(query_vectors) > 1:
+                alt_sim = cosine_similarity(query_vectors[1], doc_emb)
+                vec_sim = max(vec_sim, alt_sim)
 
-            content_lower = doc.page_content.lower()
+            chunk_text = item.get("text", "")
+            chunk_lower = chunk_text.lower()
+            token_matches = sum(1 for tok in meaningful_tokens if tok in chunk_lower)
+            lexical_ratio = (token_matches / len(meaningful_tokens)) if meaningful_tokens else 0.0
+            phrase_boost = 0.25 if (clean_query in chunk_lower or (clean_semantic_query and clean_semantic_query.lower() in chunk_lower)) else 0.0
 
-            # Sparse Keyword overlap score
-            word_matches = sum(1 for w in meaningful_words if w in content_lower)
-            word_score = (word_matches / len(meaningful_words)) if len(meaningful_words) > 0 else 0
+            combined_score = min(1.0, (vec_sim * 0.70) + (lexical_ratio * 0.20) + (phrase_boost * 0.10))
+            if combined_score >= min_threshold or phrase_boost > 0:
+                doc = Document(
+                    page_content=chunk_text,
+                    metadata={
+                        "filename": item.get("filename"),
+                        "title": item.get("filename"),
+                        "user_id": item.get("user_id"),
+                        "page": item.get("page", 1),
+                        "chunk_index": item.get("chunk_index", 0),
+                        "word_count": item.get("word_count", len(chunk_text.split()))
+                    }
+                )
+                fallback_scored.append((combined_score, doc))
 
-            # Phrase match boost
-            phrase_boost = 1.0 if clean_query in content_lower else 0.0
+        fallback_scored.sort(key=lambda x: x[0], reverse=True)
+        return fallback_scored[:top_k]
 
-            # Combined hybrid confidence score (0.0 to 1.0)
-            confidence_score = min(1.0, (word_score * 0.65) + (phrase_boost * 0.35))
+    def _identify_request_type(self, query: str, active_filename: Optional[str]) -> Tuple[str, Dict[str, Any]]:
+        """
+        Identifies whether the user request is a 'summary' or a 'question'.
+        Handles shortcuts like 'summarize here', 'summarize this', 'overview of this'.
+        """
+        clean = query.lower().strip()
 
-            # Only consider document a valid ground source if confidence score >= min_threshold or phrase match
-            if confidence_score >= min_threshold or phrase_boost > 0:
-                matched.append((confidence_score, doc))
-
-        # Sort descending by confidence score
-        matched.sort(key=lambda x: x[0], reverse=True)
-        return matched[:top_k]
-
-    def search_relevant_documents(self, query: str, top_k: int = 4, subject_filter: Optional[str] = None, filename_filter: Optional[str] = None) -> List[Document]:
-        scored = self.search_relevant_documents_with_scores(query, top_k, subject_filter, filename_filter)
-        return [doc for score, doc in scored]
-
-    def _is_gk_or_greeting(self, query: str) -> bool:
-        clean = re.sub(r'[^\w\s]', '', query.lower()).strip()
-        words = clean.split()
-        if not words:
-            return True
-
-        # 1. Greetings & Basic Conversational Phrases
-        greetings = {
-            'hi', 'hello', 'hey', 'greetings', 'good morning', 'good afternoon', 'good evening',
-            'howdy', 'hola', 'sup', 'yo', 'thanks', 'thank you', 'thx', 'bye', 'goodbye',
-            'who are you', 'what is your name', 'how are you', 'what can you do', 'help', 'test',
-            'nice to meet you', 'ok', 'okay', 'great', 'awesome'
-        }
-
-        if clean in greetings or (len(words) <= 3 and any(w in greetings for w in words)):
-            return True
-
-        # 2. Broad General Knowledge (GK) patterns
-        gk_patterns = [
-            r'\bcapital of\b',
-            r'\bprime minister of\b',
-            r'\bpresident of\b',
-            r'\bwho wrote\b',
-            r'\bwho discovered\b',
-            r'\bwho invented\b',
-            r'\bwho painted\b',
-            r'\bwho created\b',
-            r'\blargest (country|ocean|planet|river|city|animal|continent)\b',
-            r'\bsmallest (country|planet|ocean|animal|continent)\b',
-            r'\btallest (mountain|building|structure)\b',
-            r'\bcurrency of\b',
-            r'\bnational (animal|bird|flower|anthem|flag) of\b',
-            r'\bwhere is (paris|london|tokyo|new york|eiffel tower|statue of liberty)\b',
-            r'\bhow many (days|months|continents|oceans|states|countries)\b',
-            r'\bwhen did (ww1|ww2|world war|apollo 11) (start|end|happen)\b',
-            r'\bwhat is (a|an|the)?\s*(meaning|definition|formula|capital|currency|president|prime minister)\b'
+        summary_patterns = [
+            r'\bsummariz(e|ation|ing)\b',
+            r'\bgive\s+(me\s+)?(a\s+)?summary\b',
+            r'\boverview\s+of\s+(this|the|here|it)\b',
+            r'\bwhat\s+is\s+(this|here|it)\s+about\b',
+            r'\bwhat\s+is\s+(in\s+here|written\s+here|covered\s+here|given\s+here)\b',
+            r'\bbrief\s+of\s+(this|the|here|it)\b',
+            r'\bmain\s+points\s+of\s+(this|the|here|it)\b',
+            r'\bkey\s+takeaways\s+from\s+(this|the|here|it)\b'
         ]
 
-        for pattern in gk_patterns:
-            if re.search(pattern, clean):
-                return True
+        is_summary = any(re.search(pat, clean) for pat in summary_patterns)
+        if is_summary:
+            chapter_match = re.search(r'(?:chapter|unit|section)\s+(\d+|[ivxlcdm]+|[a-z]+)', clean)
+            if chapter_match:
+                return ("summary", {"type": "chapter", "chapter": chapter_match.group(1)})
+            return ("summary", {"type": "document"})
 
-        return False
+        return ("question", {})
 
-    def _contextualize_query(
+    def _generate_document_summary(
         self,
-        query: str,
-        chat_history: List[Dict[str, Any]],
-        llm: ChatGoogleGenerativeAI
-    ) -> str:
-        if not chat_history:
-            return query
+        filename: str,
+        meta_info: Dict[str, Any],
+        llm: ChatGoogleGenerativeAI,
+        chapter_info: Optional[str] = None,
+        user_id: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """
+        SEPARATE SUMMARY WORKFLOW:
+        Does NOT rely on ChromaDB's top-k similarity search.
+        Retrieves ALL chunks of the active document in page order from MongoDB.
+        """
+        chunks = get_document_chunks_from_db(filename, user_id=user_id)
+        if not chunks:
+            return {
+                "answerText": f"⚠️ Document **`{filename}`** does not have any saved pages to summarize.",
+                "sources": [],
+                "consentRequired": False
+            }
 
-        formatted_history = []
-        for msg in chat_history[-6:]:
-            role = "User" if msg.get("sender") == "user" else "Assistant"
-            text = str(msg.get("text", "")).strip()
-            if text and not text.startswith("❌") and not text.startswith("⚠️"):
-                if role == "Assistant" and len(text) > 250:
-                    text = text[:250] + "..."
-                formatted_history.append(f"{role}: {text}")
+        # Filter by chapter if requested
+        if chapter_info:
+            filtered = [
+                c for c in chunks
+                if re.search(rf'\b(?:chapter|unit|section)\s*{re.escape(chapter_info)}\b', c["text"], re.IGNORECASE)
+            ]
+            if filtered:
+                chunks = filtered
 
-        if not formatted_history:
-            return query
+        total_pages = max([c.get("page", 1) for c in chunks]) if chunks else 1
 
-        pronouns = [
-            r'\bit\b', r'\bthis\b', r'\bthat\b', r'\bthey\b', r'\bthem\b', r'\bthese\b',
-            r'\bthose\b', r'\bits\b', r'\bwhy\b', r'\bhow\b', r'\bwhat about\b', r'\bmore\b',
-            r'\bexplain\b', r'\badvantage\b', r'\bdisadvantage\b', r'\bbenefit\b'
-        ]
-        needs_context = any(re.search(p, query.lower()) for p in pronouns) or len(query.split()) <= 4
+        if len(chunks) <= 8:
+            combined_content = "\n\n".join([f"[Page {c.get('page', 1)}]: {c['text']}" for c in chunks])
+            summary_prompt = ChatPromptTemplate.from_messages([
+                ("system", (
+                    f"You are an expert academic study assistant. Provide a structured, comprehensive, and engaging summary of **{filename}**.\n\n"
+                    "Structure your output cleanly using markdown:\n"
+                    "## 📌 Executive Overview\n"
+                    "A concise high-level synopsis.\n\n"
+                    "## 🔑 Core Concepts & Key Topics\n"
+                    "Bullet points with explanations of the primary subjects discussed.\n\n"
+                    "## 💡 Important Takeaways & Definitions\n"
+                    "Key takeaways, formulas, or conclusions.\n\n"
+                    "Reference relevant page numbers in your summary."
+                )),
+                ("human", f"Please summarize the following document content in page order:\n\n{combined_content}")
+            ])
+            chain = summary_prompt | llm
+            try:
+                res = chain.invoke({})
+                summary_text = res.content if hasattr(res, 'content') else str(res)
+            except Exception as e:
+                summary_text = f"❌ Error generating summary: {str(e)}"
+        else:
+            # Multi-section synthesis for longer documents
+            batch_size = 6
+            section_summaries = []
+            for i in range(0, len(chunks), batch_size):
+                batch = chunks[i:i + batch_size]
+                batch_text = "\n\n".join([f"[Page {c.get('page', 1)}]: {c['text']}" for c in batch])
+                page_start = batch[0].get("page", 1)
+                page_end = batch[-1].get("page", page_start)
 
-        if not needs_context:
-            return query
+                sec_prompt = ChatPromptTemplate.from_messages([
+                    ("system", "Summarize this section of the study document concisely highlighting main concepts."),
+                    ("human", f"Section Pages {page_start} - {page_end}:\n\n{batch_text}")
+                ])
+                try:
+                    res_sec = (sec_prompt | llm).invoke({})
+                    sec_text = res_sec.content if hasattr(res_sec, 'content') else str(res_sec)
+                    section_summaries.append(f"### Section: Pages {page_start}–{page_end}\n{sec_text}")
+                except Exception:
+                    continue
 
-        history_str = "\n".join(formatted_history)
-        prompt_text = (
-            "Given the following conversation history and a follow-up question, rephrase the follow-up question into a clear standalone search query that can be understood without the conversation history. "
-            "Do NOT answer the question. Only output the reformulated standalone search query.\n\n"
-            f"Conversation History:\n{history_str}\n\n"
-            f"Follow-Up Question: {query}\n\n"
-            "Standalone Query:"
-        )
+            combined_sections = "\n\n".join(section_summaries)
+            final_prompt = ChatPromptTemplate.from_messages([
+                ("system", (
+                    f"You are an expert academic study assistant. You are given section-by-section summaries of the document **{filename}**.\n"
+                    "Synthesize them into an authoritative, beautifully structured final summary:\n\n"
+                    "## 📌 Executive Overview\n"
+                    "## 🔑 Core Concepts & Key Topics\n"
+                    "## 💡 Important Takeaways & Findings\n\n"
+                    "Maintain logical flow and clarity for study review."
+                )),
+                ("human", f"Sectional Summaries:\n\n{combined_sections}")
+            ])
+            try:
+                final_res = (final_prompt | llm).invoke({})
+                summary_text = final_res.content if hasattr(final_res, 'content') else str(final_res)
+            except Exception as e:
+                summary_text = f"❌ Error synthesizing document summary: {str(e)}"
 
-        try:
-            res = llm.invoke(prompt_text)
-            rephrased = res.content.strip() if hasattr(res, 'content') else str(res).strip()
-            if rephrased and len(rephrased) > 2:
-                rephrased = rephrased.strip('"\'')
-                print(f"[Follow-Up] Original query: '{query}' -> Standalone search query: '{rephrased}'")
-                return rephrased
-        except Exception as e:
-            print("Query contextualization error:", e)
+        sources = [{
+            "docId": filename,
+            "title": filename,
+            "page": f"1–{total_pages}",
+            "subject": "Full Document",
+            "confidenceScore": 1.0,
+            "relevanceScore": 1.0,
+            "relevanceLabel": "Document Summary",
+            "snippet": f"Complete multi-page synthesis of '{filename}' in page order.",
+            "fullText": "Full document processed in page order."
+        }]
 
-        return query
+        return {
+            "answerText": summary_text,
+            "sources": sources,
+            "consentRequired": False,
+            "notFoundInDoc": False,
+            "retrieved_docs_count": len(chunks)
+        }
 
     def _is_greeting(self, query: str) -> bool:
         clean = re.sub(r'[^\w\s]', '', query.lower()).strip()
@@ -245,13 +745,79 @@ class LangChainRAGStore:
 
         return False
 
+    def _contextualize_query(
+        self,
+        query: str,
+        chat_history: List[Dict[str, Any]],
+        llm: ChatGoogleGenerativeAI,
+        filename_filter: Optional[str] = None
+    ) -> Tuple[str, str]:
+        """
+        Contextualizes user queries by:
+        1. Resolving shortcuts ('here', 'in here', 'this doc') to the active document.
+        2. Rephrasing follow-up questions using recent chat history when pronouns are detected.
+        Returns: (resolved_query, clean_semantic_query)
+        """
+        resolved_query, clean_semantic = self._resolve_document_shortcuts(query, filename_filter)
+
+        if not chat_history:
+            return resolved_query, clean_semantic
+
+        formatted_history = []
+        for msg in chat_history[-6:]:
+            role = "User" if msg.get("sender") == "user" else "Assistant"
+            text = str(msg.get("text", "")).strip()
+            if text and not text.startswith("❌") and not text.startswith("⚠️"):
+                if role == "Assistant" and len(text) > 250:
+                    text = text[:250] + "..."
+                formatted_history.append(f"{role}: {text}")
+
+        if not formatted_history:
+            return resolved_query, clean_semantic
+
+        pronouns = [
+            r'\bit\b', r'\bthis\b', r'\bthat\b', r'\bthey\b', r'\bthem\b', r'\bthese\b',
+            r'\bthose\b', r'\bits\b', r'\bwhy\b', r'\bhow\b', r'\bwhat about\b', r'\bmore\b',
+            r'\bexplain\b', r'\badvantage\b', r'\bdisadvantage\b', r'\bbenefit\b',
+            r'\bhere\b', r'\bin here\b', r'\babove\b', r'\bfrom here\b'
+        ]
+        needs_context = any(re.search(p, query.lower()) for p in pronouns) or len(query.split()) <= 4
+
+        if not needs_context:
+            return resolved_query, clean_semantic
+
+        history_str = "\n".join(formatted_history)
+        doc_note = f"The student is actively reading the study document '{filename_filter}'. Shortcuts like 'here', 'this', 'it' refer to this document." if filename_filter else ""
+        prompt_text = (
+            "Given the following conversation history and a student's follow-up question, rephrase the follow-up question into a clear standalone search query that can be understood without the conversation history. "
+            f"{doc_note}\n"
+            "Do NOT answer the question. Only output the reformulated standalone search query.\n\n"
+            f"Conversation History:\n{history_str}\n\n"
+            f"Follow-Up Question: {query}\n\n"
+            "Standalone Query:"
+        )
+
+        try:
+            res = llm.invoke(prompt_text)
+            rephrased = res.content.strip() if hasattr(res, 'content') else str(res)
+            if rephrased and len(rephrased) > 2:
+                rephrased = rephrased.strip('"\'')
+                print(f"[Follow-Up] Query '{query}' rephrased to standalone: '{rephrased}'")
+                _, clean_rephrased = self._resolve_document_shortcuts(rephrased, filename_filter)
+                return rephrased, clean_rephrased
+        except Exception as e:
+            print("Query contextualization error:", e)
+
+        return resolved_query, clean_semantic
+
     def run_langchain_rag_chain(
         self,
         query: str,
         subject_filter: Optional[str] = "all",
         filename_filter: Optional[str] = None,
         allow_general: bool = False,
-        chat_history: Optional[List[Dict[str, Any]]] = None
+        chat_history: Optional[List[Dict[str, Any]]] = None,
+        user_id: Optional[int] = None
     ) -> Dict[str, Any]:
         api_key = (
             os.getenv("GEMINI_API_KEY", "").strip() or
@@ -263,14 +829,15 @@ class LangChainRAGStore:
         if not api_key or api_key in ["your_gemini_api_key_here", "your_openai_api_key_here"]:
             return {
                 "answerText": (
-                    "⚠️ **Google Gemini API Key Missing in Backend `.env`**\n\n"
-                    "Please set your Gemini API Key in `backend\\.env`:\n\n"
+                    "⚠️ **Google Gemini API Key Missing**\n\n"
+                    "Please set your Gemini API Key in `backend/.env.local` (or `backend/.env.cloud`):\n\n"
                     "```env\nGEMINI_API_KEY=AIzaSy...\n```\n\n"
                     "💡 **Get a Free Gemini API Key**: [Google AI Studio](https://aistudio.google.com/app/apikey)\n\n"
-                    "Then restart the backend server (`python run.py`)!"
+                    "Then restart the backend server!"
                 ),
                 "sources": [],
-                "consentRequired": False
+                "consentRequired": False,
+                "notFoundInDoc": False
             }
 
         llm = ChatGoogleGenerativeAI(model=model_name, google_api_key=api_key, temperature=0.2)
@@ -290,12 +857,12 @@ class LangChainRAGStore:
             if history_lines:
                 formatted_history_text = "=== RECENT CONVERSATION HISTORY ===\n" + "\n".join(history_lines) + "\n\n"
 
-        # 0. Check if query is a greeting or basic casual interaction
+        # 0. Check Greeting
         if self._is_greeting(query):
             doc_ctx = f" for active document **`{filename_filter}`**" if is_doc_specific else ""
             system_instruction = (
                 f"You are a warm, polite, and helpful AI Study Assistant{doc_ctx}. "
-                "Respond warmly, politely, and concisely to the user's greeting or casual statement, and offer to help them with their questions or study material."
+                "Respond warmly, politely, and concisely to the user's greeting, and offer to help them with their questions or study material."
             )
             prompt = ChatPromptTemplate.from_messages([
                 ("system", system_instruction + ("\n\n" + formatted_history_text if formatted_history_text else "")),
@@ -312,53 +879,69 @@ class LangChainRAGStore:
                 "answerText": answer_text,
                 "sources": [],
                 "consentRequired": False,
+                "notFoundInDoc": False,
                 "retrieved_docs_count": 0
             }
 
-        # Contextualize query if this is a follow-up question
-        search_query = self._contextualize_query(query, chat_history or [], llm)
+        # 1. Flow A: Separate Document Summary Request Flow
+        req_type, req_details = self._identify_request_type(query, filename_filter)
+        if req_type == "summary" and is_doc_specific:
+            return self._generate_document_summary(
+                filename=filename_filter,
+                meta_info=self.documents_meta.get(filename_filter, {}),
+                llm=llm,
+                chapter_info=req_details.get("chapter"),
+                user_id=user_id
+            )
 
-        # 1. Check if search query is a general knowledge question or greeting
-        is_gk_query = self._is_gk_or_greeting(search_query)
-
-        # 2. Retrieve raw scored documents using the contextualized search query
-        raw_scored_docs = self.search_relevant_documents_with_scores(
-            search_query, top_k=4, subject_filter=subject_filter, filename_filter=filename_filter, min_threshold=0.0
+        # 2. Contextualize query and resolve shortcuts ('here', 'in here', 'this doc')
+        resolved_search_query, clean_semantic_query = self._contextualize_query(
+            query=query,
+            chat_history=chat_history or [],
+            llm=llm,
+            filename_filter=filename_filter
         )
-        best_raw_score = raw_scored_docs[0][0] if raw_scored_docs else 0.0
 
-        # Retrieve documents meeting the minimum confidence threshold (0.25)
-        scored_docs = [item for item in raw_scored_docs if item[0] >= 0.25]
+        # 3. Flow B: Question Request Flow using ChromaDB Vector Index (with User Isolation)
+        scored_docs = self.search_relevant_documents_with_scores(
+            query=resolved_search_query,
+            top_k=4,
+            subject_filter=subject_filter,
+            filename_filter=filename_filter,
+            min_threshold=0.30,
+            user_id=user_id,
+            clean_semantic_query=clean_semantic_query
+        )
 
-        # If general query and score is below 0.50, ignore low/medium doc matches
-        if is_gk_query and scored_docs and scored_docs[0][0] < 0.50:
-            scored_docs = []
+        has_evidence = len(scored_docs) > 0 and scored_docs[0][0] >= 0.30
 
-        if scored_docs and scored_docs[0][0] >= 0.25:
-            # Filter to top matching confidence source(s)
-            best_score = scored_docs[0][0]
-            best_scored_docs = [item for item in scored_docs if item[0] >= (best_score - 0.05)]
-            relevant_docs = [doc for score, doc in best_scored_docs]
+        if has_evidence:
+            relevant_docs = [doc for score, doc in scored_docs]
 
             system_instruction = (
-                "You are an AI Study Assistant. Answer the student's question accurately and concisely based on the provided study material context and recent conversation history. "
-                "Maintain full continuity with the recent conversation when answering follow-up questions. "
-                "Carefully verify whether the provided study material context contains the answer to the question. "
-                "If the provided study material context DOES NOT contain the answer, or if the question is entirely unrelated to the document content, "
-                "you MUST start your response with '[NOT_IN_DOC]' on the very first line before writing any other text."
+                f"You are an AI Study Assistant helping a student with the study document **`{filename_filter}`**.\n\n"
+                "CRITICAL INSTRUCTIONS ON STUDENT SHORTCUTS & REFERENCES:\n"
+                "- The student is actively reading this document right now. When the student refers to 'here', 'in here', 'from here', 'this', 'it', 'above', 'this doc', or 'the document', "
+                f"they are specifically referring to the provided study material from **`{filename_filter}`**.\n"
+                "- For example, 'what are the tools used here' means 'what tools are mentioned or used in this study document'.\n"
+                "- Answer the student's question accurately, clearly, and concisely based strictly on the provided study material context.\n"
+                "- Maintain full continuity with recent conversation when answering follow-up questions.\n"
+                "- Carefully verify whether the provided study material context contains the answer to the question.\n"
+                "- Only output '[NOT_IN_DOC]' if the provided study material context genuinely contains NO information whatsoever about the requested topic."
             )
 
             prompt = ChatPromptTemplate.from_messages([
-                ("system", system_instruction + "\n\n" + formatted_history_text + "=== RETRIEVED STUDY MATERIAL CONTEXT (BEST CONFIDENCE SOURCE) ===\n{context}"),
+                ("system", system_instruction + "\n\n" + formatted_history_text + "=== RETRIEVED STUDY MATERIAL CONTEXT (CHROMADB VECTORS) ===\n{context}"),
                 ("human", "{input}")
             ])
 
             combine_docs_chain = create_stuff_documents_chain(llm, prompt)
 
             try:
+                # Pass resolved query so the model clearly interprets 'here' as 'in this document'
                 res_answer = combine_docs_chain.invoke({
                     "context": relevant_docs,
-                    "input": query
+                    "input": resolved_search_query
                 })
                 answer_text = res_answer.content if hasattr(res_answer, 'content') else str(res_answer)
             except Exception as e:
@@ -366,42 +949,27 @@ class LangChainRAGStore:
 
             if answer_text.startswith("[NOT_IN_DOC]"):
                 if is_doc_specific and not allow_general:
-                    if best_raw_score > 0.05:
-                        answer_notice = (
-                            f"⚠️ **Information Not Found in Document**\n\n"
-                            f"The requested answer was not found in active document **`{filename_filter}`**.\n\n"
-                            f"Would you like me to answer using general AI knowledge?"
-                        )
-                        return {
-                            "answerText": answer_notice,
-                            "sources": [],
-                            "consentRequired": True,
-                            "retrieved_docs_count": 0
-                        }
-                    else:
-                        answer_notice = (
-                            f"⚠️ **Cannot Answer Question**\n\n"
-                            f"Cannot answer for this question as it doesn't belong to the context in document **`{filename_filter}`**."
-                        )
-                        return {
-                            "answerText": answer_notice,
-                            "sources": [],
-                            "consentRequired": False,
-                            "retrieved_docs_count": 0
-                        }
+                    return {
+                        "answerText": f"I couldn't find enough information in {filename_filter} to answer your question. Would you like me to answer using general AI knowledge?",
+                        "sources": [],
+                        "consentRequired": True,
+                        "notFoundInDoc": True,
+                        "retrieved_docs_count": 0
+                    }
                 else:
                     clean_answer = answer_text.replace("[NOT_IN_DOC]", "").strip()
                     return {
                         "answerText": clean_answer,
                         "sources": [],
                         "consentRequired": False,
+                        "notFoundInDoc": False,
                         "retrieved_docs_count": 0
                     }
 
             def get_rel_label(s: float) -> str:
                 if s >= 0.65:
                     return "High Relevance"
-                elif s >= 0.35:
+                elif s >= 0.40:
                     return "Medium Relevance"
                 else:
                     return "Low Relevance"
@@ -418,43 +986,26 @@ class LangChainRAGStore:
                     "snippet": d.page_content[:160] + "...",
                     "fullText": d.page_content
                 }
-                for score, d in best_scored_docs
+                for score, d in scored_docs
             ]
 
             return {
                 "answerText": answer_text,
                 "sources": sources,
                 "consentRequired": False,
+                "notFoundInDoc": False,
                 "retrieved_docs_count": len(sources)
             }
         else:
-            # NO relevant high-confidence source found in document store for this question
             if is_doc_specific and not allow_general:
-                if best_raw_score > 0.05:
-                    answer_text = (
-                        f"⚠️ **Information Not Found in Document**\n\n"
-                        f"The requested answer was not found in active document **`{filename_filter}`**.\n\n"
-                        f"Would you like me to answer using general AI knowledge?"
-                    )
-                    return {
-                        "answerText": answer_text,
-                        "sources": [],
-                        "consentRequired": True,
-                        "retrieved_docs_count": 0
-                    }
-                else:
-                    answer_text = (
-                        f"⚠️ **Cannot Answer Question**\n\n"
-                        f"Cannot answer for this question as it doesn't belong to the context in document **`{filename_filter}`**."
-                    )
-                    return {
-                        "answerText": answer_text,
-                        "sources": [],
-                        "consentRequired": False,
-                        "retrieved_docs_count": 0
-                    }
+                return {
+                    "answerText": f"I couldn't find enough information in {filename_filter} to answer your question. Would you like me to answer using general AI knowledge?",
+                    "sources": [],
+                    "consentRequired": True,
+                    "notFoundInDoc": True,
+                    "retrieved_docs_count": 0
+                }
 
-            # Normal chat OR consent granted via allow_general=True:
             system_instruction = (
                 "You are an AI Study Assistant. Answer the student's question accurately, clearly, and comprehensively using recent conversation history and your general knowledge. "
                 "Maintain full continuity with previous questions and answers when answering follow-up questions. "
@@ -476,23 +1027,19 @@ class LangChainRAGStore:
                 "answerText": answer_text,
                 "sources": [],
                 "consentRequired": False,
+                "notFoundInDoc": False,
                 "retrieved_docs_count": 0
             }
 
     def get_documents(self) -> List[Dict[str, Any]]:
         return list(self.documents_meta.values())
 
-    def get_chunks_for_document(self, filename: str) -> List[Dict[str, Any]]:
-        return [
-            {
-                "text": d.page_content,
-                "page": d.metadata.get("page", 1),
-                "word_count": d.metadata.get("word_count", len(d.page_content.split()))
-            }
-            for d in self.documents if d.metadata.get("filename") == filename
-        ]
+    def get_chunks_for_document(self, filename: str, user_id: Optional[Any] = None) -> List[Dict[str, Any]]:
+        """Retrieves chunks directly from MongoDB database with user isolation."""
+        return get_document_chunks_from_db(filename, user_id=user_id)
 
-    def generate_quiz(self, filename: str, num_questions: int = 10, difficulty: str = "Medium") -> Dict[str, Any]:
+    def generate_quiz(self, filename: str, num_questions: int = 10, difficulty: str = "Medium", user_id: Optional[Any] = None) -> Dict[str, Any]:
+        """Generates quiz using chunks fetched directly from MongoDB database."""
         api_key = (
             os.getenv("GEMINI_API_KEY", "").strip() or
             os.getenv("GOOGLE_API_KEY", "").strip() or
@@ -501,22 +1048,13 @@ class LangChainRAGStore:
         model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 
         if not api_key:
-            return {"status": "error", "message": "Gemini API key is missing in backend `.env` file."}
+            return {"status": "error", "message": "Gemini API key is missing in backend env configuration (.env.local / .env.cloud)."}
 
-        matching_chunks = [d.page_content for d in self.documents if d.metadata.get("filename") == filename]
-        if not matching_chunks:
-            try:
-                from app.db import get_all_documents_db
-                db_docs = get_all_documents_db()
-                for doc_item in db_docs:
-                    if doc_item["title"] == filename:
-                        matching_chunks = [c["text"] for c in doc_item.get("chunks", [])]
-                        break
-            except Exception as e:
-                print("Error fetching DB chunks for quiz:", e)
+        db_chunks = get_document_chunks_from_db(filename, user_id=user_id)
+        matching_chunks = [c["text"] for c in db_chunks]
 
         if not matching_chunks:
-            return {"status": "error", "message": f"No content found for document '{filename}'"}
+            return {"status": "error", "message": f"No content found in database for document '{filename}'"}
 
         combined_text = "\n\n".join(matching_chunks)
         words = combined_text.split()
@@ -555,7 +1093,7 @@ class LangChainRAGStore:
         try:
             res = llm.invoke(messages)
             raw_response = res.content if hasattr(res, 'content') else str(res)
-            
+
             clean_json = raw_response.strip()
             if "```" in clean_json:
                 match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', clean_json)
@@ -567,7 +1105,7 @@ class LangChainRAGStore:
 
             quiz_data = json.loads(clean_json)
             raw_qs = quiz_data.get("questions", [])
-            
+
             sanitized_questions = []
             for idx, q in enumerate(raw_qs):
                 opts = q.get("options", [])

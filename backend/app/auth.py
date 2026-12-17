@@ -5,9 +5,9 @@ import time
 from typing import Optional, Dict, Any
 from fastapi import HTTPException, Security, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from dotenv import load_dotenv
+from app.db import load_app_env
 
-load_dotenv()
+load_app_env()
 
 JWT_SECRET = os.getenv("JWT_SECRET", "study_assistant_default_secure_secret_key_2026")
 JWT_ALGORITHM = "HS256"

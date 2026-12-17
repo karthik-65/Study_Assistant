@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Plus, MessageSquare, Trash2 } from 'lucide-react';
+import { Plus, MessageSquare, Trash2, X } from 'lucide-react';
 
 export default function LeftSidebar({
   activeDoc,
@@ -72,14 +72,19 @@ export default function LeftSidebar({
               background: 'var(--bg-card)',
               border: '1px dashed var(--border-color)',
               borderRadius: 'var(--radius-sm)',
-              padding: '0.9rem 0.85rem',
-              fontSize: '0.82rem',
+              padding: '1.25rem 0.85rem',
+              fontSize: '0.84rem',
               color: 'var(--text-muted)',
-              fontStyle: 'italic',
               textAlign: 'center',
-              marginTop: '0.5rem'
+              marginTop: '0.5rem',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: '0.4rem'
             }}>
-              No chat history yet
+              <MessageSquare style={{ width: 22, height: 22, opacity: 0.4, marginBottom: '0.15rem' }} />
+              <span style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>No chats yet</span>
+              <span style={{ fontSize: '0.75rem', opacity: 0.8 }}>Start a new chat to begin</span>
             </div>
           ) : (
             <div style={{

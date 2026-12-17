@@ -1,14 +1,17 @@
-const API_BASE_URL = import.meta.env.VITE_API_URL || '/api';
+const RAW_API_URL = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+const API_BASE_URL = RAW_API_URL
+  ? (RAW_API_URL.endsWith('/api') ? RAW_API_URL : `${RAW_API_URL}/api`)
+  : '/api';
 
 const TOKEN_KEY = 'study_assistant_auth_token';
 const USER_KEY = 'study_assistant_user_info';
 
 // Auth State Helpers
-export function getAuthToken() {
+function getAuthToken() {
   return localStorage.getItem(TOKEN_KEY);
 }
 
-export function setAuthToken(token) {
+function setAuthToken(token) {
   if (token) {
     localStorage.setItem(TOKEN_KEY, token);
   } else {
@@ -27,7 +30,7 @@ export function getStoredUser() {
   }
 }
 
-export function setStoredUser(user) {
+function setStoredUser(user) {
   if (user) {
     localStorage.setItem(USER_KEY, JSON.stringify(user));
   } else {
@@ -61,10 +64,6 @@ export async function registerUser({ username, email, password }) {
   if (!res.ok) {
     throw new Error(data.detail || 'Registration failed');
   }
-  if (data.token) {
-    setAuthToken(data.token);
-    setStoredUser(data.user);
-  }
   return data;
 }
 
@@ -85,7 +84,7 @@ export async function loginUser({ identifier, password }) {
   return data;
 }
 
-export function checkAuthResponse(res) {
+function checkAuthResponse(res) {
   if (res && res.status === 401) {
     clearAuth();
     window.dispatchEvent(new Event('study_assistant_session_expired'));
@@ -230,19 +229,6 @@ export async function saveChatMessage(docKey, message) {
     checkAuthResponse(res);
   } catch (err) {
     console.error("Save history error:", err);
-  }
-}
-
-export async function clearChatHistory(docKey = 'all') {
-  try {
-    const res = await fetch(`${API_BASE_URL}/history/clear`, {
-      method: 'POST',
-      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ doc_key: docKey })
-    });
-    checkAuthResponse(res);
-  } catch (err) {
-    console.error("Clear history error:", err);
   }
 }
 

@@ -2,6 +2,7 @@
 .env
 .env.*
 *.local
+*.pem
 
 # Python artifacts
 __pycache__/
@@ -29,10 +30,12 @@ wheels/
 .installed.cfg
 *.egg
 
-# Database files (SQLite leftovers, etc.)
+# Database files (SQLite leftovers, ChromaDB, etc.)
 *.db
 *.sqlite
 *.sqlite3
+backend/chroma_db/
+chroma_db/
 
 # Node & Frontend dependencies and builds
 node_modules/
@@ -56,5 +59,8 @@ logs/
 *.njsproj
 *.sln
 *.sw?
+
+# Deprecated deployment files
+DEPLOYMENT_AWS.md
 .DS_Store
 Thumbs.db

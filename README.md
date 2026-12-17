@@ -1,6 +1,6 @@
 # AI Study Assistant 🎓🤖
 
-An intelligent, interactive AI Study Assistant built with **FastAPI**, **LangChain**, **Google Gemini**, **MySQL**, and **React (Vite)**.
+An intelligent, interactive AI Study Assistant built with **FastAPI**, **LangChain**, **Google Gemini**, **MongoDB**, and **React (Vite)**.
 
 ---
 
@@ -20,7 +20,7 @@ An intelligent, interactive AI Study Assistant built with **FastAPI**, **LangCha
   - Configurable question count, difficulty levels, timer, and detailed explanations.
 - **🔒 Authentication & History**:
   - JWT authentication and PBKDF2 password hashing.
-  - Multi-user isolation for documents, chat sessions, and history stored in MySQL.
+  - Multi-user isolation for documents, chat sessions, and history stored in MongoDB.
 - **🎨 Modern Responsive UI**:
   - Clean glassmorphism design with Dark and Light mode support.
   - LaTeX math rendering with KaTeX.
@@ -31,7 +31,7 @@ An intelligent, interactive AI Study Assistant built with **FastAPI**, **LangCha
 
 - **Frontend**: React 19, Vite, KaTeX, Lucide React
 - **Backend**: FastAPI, Uvicorn, LangChain, LangChain Google GenAI, PyPDF
-- **Database**: MySQL (users, documents, chat sessions, message history)
+- **Database**: MongoDB (users, documents, chat sessions, message history)
 - **AI Model**: Google Gemini (`gemini-2.5-flash`)
 
 ---
@@ -41,7 +41,7 @@ An intelligent, interactive AI Study Assistant built with **FastAPI**, **LangCha
 ### 1. Prerequisites
 - Python 3.10+
 - Node.js 18+ & npm
-- MySQL Server (e.g., MySQL Community Server or XAMPP)
+- MongoDB (local MongoDB Community Server, Docker `mongo:7`, or MongoDB Atlas)
 
 ---
 
@@ -67,20 +67,21 @@ An intelligent, interactive AI Study Assistant built with **FastAPI**, **LangCha
    ```
 
 4. Configure environment variables:
-   Create or edit `backend/.env`:
-   ```bash
-   nano .env
-   ```
-   Fill in your configuration:
-   - `GEMINI_API_KEY`: Your Gemini API key from [Google AI Studio](https://aistudio.google.com/app/apikey).
-   - `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE`: Your MySQL database credentials.
-   - `JWT_SECRET`: A secure secret string for signing JWT tokens.
+   - For **Local Development**: edit `backend/.env.local`
+   - For **Cloud Deployment**: edit `backend/.env.cloud`
 
-5. Start the backend server:
+   The system **automatically detects and switches** between local and cloud databases without manual toggles.
+
+5. Test database connection & initialize tables:
+   ```bash
+   python test_db.py --init
+   ```
+
+6. Start the backend server:
    ```bash
    python run.py
    ```
-   The backend API will run at `http://localhost:8000`.
+   The backend API will run at `http://localhost:8000` (API Docs at `http://localhost:8000/docs`).
 
 ---
 
@@ -104,46 +105,38 @@ An intelligent, interactive AI Study Assistant built with **FastAPI**, **LangCha
 
 ---
 
-## 🐳 Docker & AWS Cloud Deployment
+## 🐳 Docker & Render Deployment
 
-Deploy the full stack with **Docker Compose** on an **AWS EC2 (Ubuntu)** instance connecting to **AWS RDS (MySQL)**:
+Deploy the full stack with **Docker Compose** locally or on any VM, or host it for free on **Render**:
 
 ```
-                         USERS
-                           │
-                           │ HTTPS (443)
-                           ▼
-                    ┌─────────────┐
-                    │   AWS EC2   │
-                    │   Ubuntu    │
-                    └──────┬──────┘
-                           │
-                         Docker
-                           │
-                  ┌────────┴────────┐
-                  │                 │
-                  ▼                 ▼
-            React + Nginx       FastAPI
-              Container        Container
-              (Port 80)        (Port 8000)
-                                    │
-                                    │ MySQL (Port 3306)
-                                    ▼
-                              ┌───────────┐
-                              │ AWS RDS   │
-                              │   MySQL   │
-                              └───────────┘
+                         STUDENT BROWSER
+                                │
+               ┌────────────────┴────────────────┐
+               │                                 │
+               ▼ (Render Free Cloud)             ▼ (Docker Compose)
+     ┌───────────────────┐             ┌───────────────────┐
+     │ Render Services   │             │ Docker Containers │
+     │ - Backend Web Svc │             │ - Frontend Nginx  │
+     │ - Frontend Static │             │ - FastAPI Backend │
+     └─────────┬─────────┘             └─────────┬─────────┘
+               │                                 │
+               ▼                                 ▼
+     ┌───────────────────┐             ┌───────────────────┐
+     │ MongoDB Atlas     │             │ MongoDB Database  │
+     │ (Free Cloud Tier) │             │ (Port 27017)      │
+     └───────────────────┘             └───────────────────┘
 ```
 
 ### Quick Run with Docker Compose:
-1. Ensure your `backend/.env` is configured.
+1. Ensure your `backend/.env.local` is configured.
 2. Build and launch containers:
    ```bash
    docker compose up -d --build
    ```
-3. Access your application at `http://localhost` (or your EC2 IP).
+3. Access your application at `http://localhost`.
 
-👉 **For complete step-by-step instructions on AWS EC2, AWS RDS MySQL, and SSL/HTTPS setup, see [DEPLOYMENT_AWS.md](DEPLOYMENT_AWS.md).**
+👉 **For complete step-by-step instructions on Render Free-Tier and Docker deployment, see [DEPLOYMENT.md](DEPLOYMENT.md).**
 
 ---
 
@@ -154,7 +147,7 @@ Study Assistant/
 ├── backend/
 │   ├── app/
 │   │   ├── auth.py          # JWT authentication & password hashing
-│   │   ├── db.py            # MySQL database connection & CRUD operations
+│   │   ├── db.py            # MongoDB database connection & CRUD operations
 │   │   ├── main.py          # FastAPI application & endpoints
 │   │   ├── pdf_processor.py # PDF extraction & document chunking
 │   │   └── rag_service.py   # LangChain RAG & Gemini quiz generation

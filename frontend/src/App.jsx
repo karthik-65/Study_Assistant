@@ -197,11 +197,34 @@ export default function App() {
   };
 
   const handleDeleteOpenChat = async (sessionId) => {
-    await deleteOpenChatSession(sessionId);
+    // 1. Optimistically update session list immediately
+    const remainingSessions = openChatSessions.filter(s => s.session_id !== sessionId);
+    setOpenChatSessions(remainingSessions);
+
+    // 2. Clear cached messages for this deleted chat from local state
+    setFileChats(prev => {
+      const updated = { ...prev };
+      delete updated[sessionId];
+      return updated;
+    });
+
+    // 3. If the chat that was just deleted is currently active, transition smoothly
     if (activeOpenChatId === sessionId) {
-      setActiveOpenChatId(`open_${Date.now()}`);
+      setActiveDoc(null);
+      if (remainingSessions.length > 0) {
+        setActiveOpenChatId(remainingSessions[0].session_id);
+      } else {
+        setActiveOpenChatId(`open_${Date.now()}`);
+      }
     }
-    loadOpenChatSessions();
+
+    // 4. Delete from backend database and synchronize
+    try {
+      await deleteOpenChatSession(sessionId);
+    } catch (err) {
+      console.error("Delete open chat error:", err);
+    }
+    await loadOpenChatSessions();
   };
 
   const handleFileUploadSuccess = (docObj) => {

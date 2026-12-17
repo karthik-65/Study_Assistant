@@ -139,6 +139,7 @@ export default function ChatView({
         text: response.answerText || response.answer || "No response received.",
         sources: response.sources || [],
         consentRequired: response.consentRequired || false,
+        notFoundInDoc: response.notFoundInDoc || false,
         originalQuery: textToSend,
         timestamp: new Date()
       };
@@ -154,6 +155,19 @@ export default function ChatView({
       }, docKeyToSend);
     } finally {
       setLoadingSessions(prev => ({ ...prev, [docKeyToSend]: false }));
+    }
+  };
+
+  const handleDeclineConsent = () => {
+    const docKeyToSend = currentDocKey || (activeDoc ? (activeDoc.title || activeDoc.doc_id) : 'all');
+    if (onAddMessage) {
+      onAddMessage({
+        id: `declined_${Date.now()}`,
+        sender: 'assistant',
+        text: `Understood! I will keep focusing strictly on **\`${activeDoc ? (activeDoc.title || activeDoc.doc_id) : 'this document'}\`**. Let me know if you have other questions about it!`,
+        sources: [],
+        timestamp: new Date()
+      }, docKeyToSend);
     }
   };
 
@@ -553,6 +567,28 @@ export default function ChatView({
                   lineHeight: 1.6,
                   maxWidth: '560px'
                 }}>
+                  {/* Not found in document badge matching Image 2 */}
+                  {(msg.notFoundInDoc || msg.consentRequired) && (
+                    <div style={{ marginBottom: '0.6rem' }}>
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.35rem',
+                          padding: '0.22rem 0.65rem',
+                          fontSize: '0.73rem',
+                          fontWeight: 700,
+                          borderRadius: '9999px',
+                          background: 'rgba(249, 115, 22, 0.16)',
+                          color: '#fb923c',
+                          border: '1px solid rgba(249, 115, 22, 0.35)'
+                        }}
+                      >
+                        Not found in document
+                      </span>
+                    </div>
+                  )}
+
                   {msg.type === 'doc_indexed' && msg.fileData ? (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
@@ -594,20 +630,28 @@ export default function ChatView({
                     renderFormattedMarkdown(msg.text)
                   )}
 
-                  {/* Consent Action Button for Doc Specific Chats */}
+                  {/* Consent Action Buttons matching Image 2 */}
                   {msg.consentRequired && (
                     <div style={{
-                      marginTop: '0.75rem',
+                      marginTop: '0.85rem',
                       display: 'flex',
-                      gap: '0.5rem',
+                      gap: '0.6rem',
+                      alignItems: 'center',
                       flexWrap: 'wrap'
                     }}>
                       <button
                         className="btn-primary"
-                        style={{ padding: '0.4rem 0.85rem', fontSize: '0.78rem' }}
+                        style={{ padding: '0.45rem 1rem', fontSize: '0.82rem', borderRadius: '8px' }}
                         onClick={() => handleSend(msg.originalQuery || inputQuery, true)}
                       >
-                        Yes, Answer with General AI
+                        Yes, continue
+                      </button>
+                      <button
+                        className="btn-secondary"
+                        style={{ padding: '0.45rem 1rem', fontSize: '0.82rem', borderRadius: '8px' }}
+                        onClick={handleDeclineConsent}
+                      >
+                        No, thanks
                       </button>
                     </div>
                   )}

@@ -1,0 +1,49 @@
+# Render Blueprint Specification (render.yaml)
+# Learn more: https://render.com/docs/blueprint-spec
+
+services:
+  # 1. FastAPI Python RAG Backend Web Service
+  - type: web
+    name: study-assistant-backend
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    plan: free
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: GEMINI_API_KEY
+        sync: false # Set in Render Dashboard
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: MONGO_URI
+        sync: false # Cloud MongoDB Atlas URI (e.g. mongodb+srv://user:pass@cluster.mongodb.net/?retryWrites=true&w=majority)
+      - key: MONGO_DB_NAME
+        value: study_assistant
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CHROMA_PERSIST_DIR
+        value: /tmp/chroma_db
+
+  # 2. React + Vite Frontend Static Site
+  - type: web
+    name: study-assistant-frontend
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm install && npm run build
+    staticPublishPath: dist
+    plan: free
+    autoDeploy: true
+    envVars:
+      - key: VITE_API_URL
+        fromService:
+          type: web
+          name: study-assistant-backend
+          property: url
+    routes:
+      # React SPA Rewrites
+      - type: rewrite
+        source: /*
+        destination: /index.html
