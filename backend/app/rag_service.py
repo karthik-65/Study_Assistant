@@ -6,7 +6,6 @@ import hashlib
 from typing import List, Dict, Any, Optional, Tuple
 
 from langchain_core.documents import Document
-from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 try:
@@ -661,8 +660,8 @@ class LangChainRAGStore:
 
         if len(chunks) <= 8:
             combined_content = "\n\n".join([f"[Page {c.get('page', 1)}]: {c['text']}" for c in chunks])
-            summary_prompt = ChatPromptTemplate.from_messages([
-                ("system", (
+            messages = [
+                SystemMessage(content=(
                     f"You are an expert academic study assistant. Provide a structured, comprehensive, and engaging summary of **{filename}**.\n\n"
                     "Structure your output cleanly using markdown:\n"
                     "## 📌 Executive Overview\n"
@@ -673,11 +672,10 @@ class LangChainRAGStore:
                     "Key takeaways, formulas, or conclusions.\n\n"
                     "Reference relevant page numbers in your summary."
                 )),
-                ("human", f"Please summarize the following document content in page order:\n\n{combined_content}")
-            ])
-            chain = summary_prompt | llm
+                HumanMessage(content=f"Please summarize the following document content in page order:\n\n{combined_content}")
+            ]
             try:
-                res = chain.invoke({})
+                res = llm.invoke(messages)
                 summary_text = _extract_llm_text(res)
             except Exception as e:
                 summary_text = f"❌ Error generating summary: {str(e)}"
@@ -691,20 +689,20 @@ class LangChainRAGStore:
                 page_start = batch[0].get("page", 1)
                 page_end = batch[-1].get("page", page_start)
 
-                sec_prompt = ChatPromptTemplate.from_messages([
-                    ("system", "Summarize this section of the study document concisely highlighting main concepts."),
-                    ("human", f"Section Pages {page_start} - {page_end}:\n\n{batch_text}")
-                ])
+                sec_messages = [
+                    SystemMessage(content="Summarize this section of the study document concisely highlighting main concepts."),
+                    HumanMessage(content=f"Section Pages {page_start} - {page_end}:\n\n{batch_text}")
+                ]
                 try:
-                    res_sec = (sec_prompt | llm).invoke({})
+                    res_sec = llm.invoke(sec_messages)
                     sec_text = _extract_llm_text(res_sec)
                     section_summaries.append(f"### Section: Pages {page_start}–{page_end}\n{sec_text}")
                 except Exception:
                     continue
 
             combined_sections = "\n\n".join(section_summaries)
-            final_prompt = ChatPromptTemplate.from_messages([
-                ("system", (
+            final_messages = [
+                SystemMessage(content=(
                     f"You are an expert academic study assistant. You are given section-by-section summaries of the document **{filename}**.\n"
                     "Synthesize them into an authoritative, beautifully structured final summary:\n\n"
                     "## 📌 Executive Overview\n"
@@ -712,10 +710,10 @@ class LangChainRAGStore:
                     "## 💡 Important Takeaways & Findings\n\n"
                     "Maintain logical flow and clarity for study review."
                 )),
-                ("human", f"Sectional Summaries:\n\n{combined_sections}")
-            ])
+                HumanMessage(content=f"Sectional Summaries:\n\n{combined_sections}")
+            ]
             try:
-                final_res = (final_prompt | llm).invoke({})
+                final_res = llm.invoke(final_messages)
                 summary_text = _extract_llm_text(final_res)
             except Exception as e:
                 summary_text = f"❌ Error synthesizing document summary: {str(e)}"
@@ -858,12 +856,12 @@ class LangChainRAGStore:
             "- Generate interactive multiple-choice quizzes (via the Quiz tab).\n"
             "- Explain difficult concepts or give study tips.\n"
         )
-        prompt = ChatPromptTemplate.from_messages([
-            ("system", system_instruction + ("\n" + formatted_history_text if formatted_history_text else "")),
-            ("human", "{input}")
-        ])
+        messages = [
+            SystemMessage(content=system_instruction + ("\n" + formatted_history_text if formatted_history_text else "")),
+            HumanMessage(content=query)
+        ]
         try:
-            res = (prompt | llm).invoke({"input": query})
+            res = llm.invoke(messages)
             answer_text = _extract_llm_text(res)
         except Exception:
             answer_text = (
@@ -999,13 +997,12 @@ class LangChainRAGStore:
                 f"You are a warm, polite, and helpful AI Study Assistant{doc_ctx}. "
                 "Respond warmly, politely, and concisely to the user's greeting, and offer to help them with their questions or study material."
             )
-            prompt = ChatPromptTemplate.from_messages([
-                ("system", system_instruction + ("\n\n" + formatted_history_text if formatted_history_text else "")),
-                ("human", "{input}")
-            ])
-            chain = prompt | llm
+            messages = [
+                SystemMessage(content=system_instruction + ("\n\n" + formatted_history_text if formatted_history_text else "")),
+                HumanMessage(content=query)
+            ]
             try:
-                res = chain.invoke({"input": query})
+                res = llm.invoke(messages)
                 answer_text = _extract_llm_text(res)
             except Exception:
                 answer_text = f"Hello! 👋 I'm your AI Study Assistant{doc_ctx}. How can I help you with your studies today?"
@@ -1075,20 +1072,15 @@ class LangChainRAGStore:
                 "- Only output '[NOT_IN_DOC]' if the provided study material context genuinely contains NO information whatsoever about the requested topic."
             )
 
-            prompt = ChatPromptTemplate.from_messages([
-                ("system", system_instruction + "\n\n" + formatted_history_text + "=== RETRIEVED STUDY MATERIAL CONTEXT (CHROMADB VECTORS) ===\n{context}"),
-                ("human", "{input}")
-            ])
-
-            rag_chain = prompt | llm
             context_text = "\n\n".join(doc.page_content for doc in relevant_docs)
+            messages = [
+                SystemMessage(content=system_instruction + "\n\n" + formatted_history_text + "=== RETRIEVED STUDY MATERIAL CONTEXT (CHROMADB VECTORS) ===\n" + context_text),
+                HumanMessage(content=resolved_search_query)
+            ]
 
             try:
                 # Pass resolved query so the model clearly interprets 'here' as 'in this document'
-                res_answer = rag_chain.invoke({
-                    "context": context_text,
-                    "input": resolved_search_query
-                })
+                res_answer = llm.invoke(messages)
                 answer_text = _extract_llm_text(res_answer)
             except Exception as e:
                 answer_text = f"❌ **LangChain Execution Error**: {str(e)}"
@@ -1157,14 +1149,13 @@ class LangChainRAGStore:
                 "Maintain full continuity with previous questions and answers when answering follow-up questions. "
                 "Use LaTeX math formatting ($...$ or $$...$$) where relevant."
             )
-            prompt = ChatPromptTemplate.from_messages([
-                ("system", system_instruction + ("\n\n" + formatted_history_text if formatted_history_text else "")),
-                ("human", "{input}")
-            ])
+            messages = [
+                SystemMessage(content=system_instruction + ("\n\n" + formatted_history_text if formatted_history_text else "")),
+                HumanMessage(content=query)
+            ]
 
-            chain = prompt | llm
             try:
-                res = chain.invoke({"input": query})
+                res = llm.invoke(messages)
                 answer_text = _extract_llm_text(res)
             except Exception as e:
                 answer_text = f"❌ **LLM Execution Error**: {str(e)}"
