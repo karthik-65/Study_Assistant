@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import socket
 from datetime import datetime, timezone
@@ -375,30 +376,61 @@ def get_user_by_id_db(user_id: Any) -> Optional[Dict[str, Any]]:
 
 # ----------------- Document Storage Functions -----------------
 
-def save_document_db(filename: str, subject: str, total_pages: int, chunks: List[Dict[str, Any]], user_id: Optional[Any] = None):
+def save_document_db(
+    filename: str,
+    subject: str,
+    total_pages: int,
+    chunks: Any = 0,
+    user_id: Optional[Any] = None,
+    file_hash: Optional[str] = None,
+):
+    """Save lightweight document metadata (chunks and vectors live exclusively in document_chunks)."""
     db = get_db()
     uid = _norm_user_id(user_id)
     now = datetime.now(timezone.utc)
+    chunks_count = len(chunks) if isinstance(chunks, list) else int(chunks or 0)
+    update_fields: Dict[str, Any] = {
+        "filename": filename,
+        "user_id": uid,
+        "subject": subject,
+        "total_pages": total_pages,
+        "chunks_count": chunks_count,
+        "created_at": now,
+    }
+    if file_hash is not None:
+        update_fields["file_hash"] = file_hash
+
     db.documents.update_one(
         {"filename": filename, "user_id": uid},
         {
-            "$set": {
-                "filename": filename,
-                "user_id": uid,
-                "subject": subject,
-                "total_pages": total_pages,
-                "chunks_count": len(chunks),
-                "chunks": chunks,
-                "created_at": now,
-            }
+            "$set": update_fields,
+            "$unset": {"chunks": ""},
         },
         upsert=True,
     )
 
 
-def get_all_documents_db(user_id: Optional[Any] = None) -> List[Dict[str, Any]]:
+def get_document_by_filename_db(filename: str, user_id: Optional[Any] = None) -> Optional[Dict[str, Any]]:
+    """Fetch metadata for a single document (excluding any legacy chunks array)."""
     db = get_db()
-    cursor = db.documents.find(_user_filter(user_id)).sort("created_at", DESCENDING)
+    query = {"filename": filename, **_user_filter(user_id)}
+    d = db.documents.find_one(query, {"chunks": 0})
+    if not d:
+        return None
+    return {
+        "doc_id": d["filename"],
+        "title": d["filename"],
+        "subject": d.get("subject", "General"),
+        "totalPages": d.get("total_pages", 1),
+        "chunks_count": d.get("chunks_count", 0),
+        "file_hash": d.get("file_hash"),
+    }
+
+
+def get_all_documents_db(user_id: Optional[Any] = None) -> List[Dict[str, Any]]:
+    """Fetch lightweight document metadata only (projected without chunks payload)."""
+    db = get_db()
+    cursor = db.documents.find(_user_filter(user_id), {"chunks": 0}).sort("created_at", DESCENDING)
     docs = []
     for d in cursor:
         docs.append({
@@ -407,7 +439,7 @@ def get_all_documents_db(user_id: Optional[Any] = None) -> List[Dict[str, Any]]:
             "subject": d.get("subject"),
             "totalPages": d.get("total_pages", 1),
             "chunks_count": d.get("chunks_count", 0),
-            "chunks": d.get("chunks", []),
+            "file_hash": d.get("file_hash"),
         })
     return docs
 
@@ -485,6 +517,51 @@ def get_all_chunks_with_embeddings_db(filename: Optional[str] = None, user_id: O
                 "embedding": emb,
             })
     return results
+
+
+def keyword_search_chunks_db(
+    keywords: List[str],
+    filename: Optional[str] = None,
+    user_id: Optional[Any] = None,
+    limit: int = 8,
+) -> List[Dict[str, Any]]:
+    """Fallback keyword search directly against MongoDB document_chunks when embeddings are unavailable."""
+    clean_terms = [re.escape(k.strip()) for k in keywords if k and len(k.strip()) > 1]
+    if not clean_terms:
+        return []
+
+    db = get_db()
+    pattern = "|".join(clean_terms[:10])
+    query: Dict[str, Any] = {
+        "chunk_text": {"$regex": pattern, "$options": "i"},
+        **_user_filter(user_id),
+    }
+    if filename and filename != "all":
+        query["filename"] = filename
+
+    cursor = db.document_chunks.find(query, {"embedding": 0}).limit(limit * 3)
+    scored = []
+    lower_terms = [k.strip().lower() for k in keywords if k and len(k.strip()) > 1]
+    for d in cursor:
+        txt = d.get("chunk_text", "")
+        txt_lower = txt.lower()
+        hits = sum(1 for t in lower_terms if t in txt_lower)
+        score = min(1.0, hits / max(1, len(lower_terms)))
+        scored.append((
+            score,
+            {
+                "id": str(d["_id"]),
+                "user_id": d.get("user_id"),
+                "filename": d["filename"],
+                "chunk_index": d["chunk_index"],
+                "page": d.get("page_num", 1),
+                "text": txt,
+                "word_count": d.get("word_count", 0),
+            },
+        ))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in scored[:limit]]
 
 
 # ----------------- Open Chat Sessions Functions -----------------

@@ -1,3 +1,5 @@
+import os
+import hashlib
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -8,6 +10,7 @@ from app.rag_service import LangChainRAGStore
 from app.db import (
     init_db,
     save_document_db,
+    get_document_by_filename_db,
     get_all_documents_db,
     save_message_db,
     get_messages_db,
@@ -216,6 +219,9 @@ def health_check():
         "db_host": info["host"]
     }
 
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", 25))
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+
 @app.post("/api/upload")
 async def upload_document(
     file: UploadFile = File(...),
@@ -225,8 +231,33 @@ async def upload_document(
     try:
         user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
         content = await file.read()
+        if len(content) > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File exceeds maximum allowed size of {MAX_UPLOAD_MB} MB."
+            )
+
         filename = file.filename
-        if filename.endswith(".pdf"):
+        file_hash = hashlib.sha256(content).hexdigest()
+        existing_doc = get_document_by_filename_db(filename, user_id=user_id)
+        if existing_doc and existing_doc.get("file_hash") == file_hash and existing_doc.get("chunks_count", 0) > 0:
+            rag_store.documents_meta[filename] = {
+                "doc_id": filename,
+                "title": filename,
+                "subject": existing_doc.get("subject") or subject,
+                "totalPages": existing_doc.get("totalPages", 1),
+                "chunks_count": existing_doc.get("chunks_count", 0),
+            }
+            return {
+                "status": "success",
+                "deduplicated": True,
+                "filename": filename,
+                "subject": existing_doc.get("subject") or subject,
+                "chunks_created": existing_doc.get("chunks_count", 0),
+                "total_pages": existing_doc.get("totalPages", 1),
+            }
+
+        if filename.lower().endswith(".pdf"):
             docs = processor.process_pdf(content, filename, subject)
             total_pages = max([d.metadata.get("page", 1) for d in docs]) if docs else 1
         else:
@@ -236,16 +267,15 @@ async def upload_document(
 
         rag_store.add_documents(filename, subject, total_pages, docs, user_id=user_id)
 
-        # Save to MongoDB Database
-        chunk_dicts = [
-            {
-                "text": d.page_content,
-                "page": d.metadata.get("page", 1),
-                "word_count": d.metadata.get("word_count", len(d.page_content.split()))
-            }
-            for d in docs
-        ]
-        save_document_db(filename, subject, total_pages, chunk_dicts, user_id=user_id)
+        # Save lightweight metadata to MongoDB (chunks live exclusively in document_chunks)
+        save_document_db(
+            filename,
+            subject,
+            total_pages,
+            len(docs),
+            user_id=user_id,
+            file_hash=file_hash,
+        )
 
         return {
             "status": "success",
@@ -254,6 +284,8 @@ async def upload_document(
             "chunks_created": len(docs),
             "total_pages": total_pages
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -347,12 +379,17 @@ def delete_open_chat(session_id: str, user_payload: Optional[Dict[str, Any]] = D
     return {"status": "success"}
 
 @app.post("/api/quiz/generate")
-def generate_quiz_endpoint(req: QuizGenerateRequest):
+def generate_quiz_endpoint(
+    req: QuizGenerateRequest,
+    user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional),
+):
     try:
+        user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
         result = rag_store.generate_quiz(
             filename=req.filename,
             num_questions=req.num_questions or 10,
-            difficulty=req.difficulty or "Medium"
+            difficulty=req.difficulty or "Medium",
+            user_id=user_id,
         )
         return result
     except Exception as e:

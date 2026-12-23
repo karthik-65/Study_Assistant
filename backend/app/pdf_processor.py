@@ -9,7 +9,7 @@ except ImportError:
 from langchain_core.documents import Document
 
 class DocumentProcessor:
-    def __init__(self, chunk_size: int = 500, chunk_overlap: int = 50):
+    def __init__(self, chunk_size: int = 950, chunk_overlap: int = 150):
         self.text_splitter = RecursiveCharacterTextSplitter(
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
@@ -71,5 +71,9 @@ class DocumentProcessor:
         return split_docs
 
     def _clean_text(self, text: str) -> str:
-        text = re.sub(r'\s+', ' ', text)
+        # Normalize horizontal spaces while preserving paragraph/line breaks for recursive splitting
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        text = re.sub(r'[ \t]+', ' ', text)
+        text = re.sub(r' *\n *', '\n', text)
+        text = re.sub(r'\n{3,}', '\n\n', text)
         return text.strip()

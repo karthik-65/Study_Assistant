@@ -2,11 +2,13 @@ import os
 import re
 import json
 import math
+import time
 import hashlib
 from typing import List, Dict, Any, Optional, Tuple
+from pydantic import BaseModel, Field
 
 from langchain_core.documents import Document
-from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 try:
     from langchain_google_genai import GoogleGenerativeAIEmbeddings
@@ -24,6 +26,7 @@ from app.db import (
     save_document_chunks_db,
     get_document_chunks_from_db,
     get_all_chunks_with_embeddings_db,
+    keyword_search_chunks_db,
     delete_document_db,
     load_app_env
 )
@@ -60,11 +63,40 @@ def _extract_llm_text(res: Any) -> str:
     return str(content) if content is not None else ""
 
 
+_LLM_CACHE: Dict[Tuple[str, str, float], ChatGoogleGenerativeAI] = {}
+
+
+def _get_llm(api_key: str, model_name: str, temperature: float = 0.2) -> ChatGoogleGenerativeAI:
+    """Reuse ChatGoogleGenerativeAI client instances across requests."""
+    key = (api_key, model_name, float(temperature))
+    if key not in _LLM_CACHE:
+        _LLM_CACHE[key] = ChatGoogleGenerativeAI(
+            model=model_name,
+            google_api_key=api_key,
+            temperature=temperature,
+        )
+    return _LLM_CACHE[key]
+
+
+class QuizQuestionSchema(BaseModel):
+    id: int = Field(default=1)
+    question: str
+    options: List[str]
+    correct_answer: str
+    explanation: str = Field(default="Based on the study document.")
+
+
+class QuizPayloadSchema(BaseModel):
+    title: str
+    questions: List[QuizQuestionSchema]
+
+
 class EmbeddingManager:
-    """Manages dense vector embeddings using Google Generative AI with a deterministic fallback."""
+    """Manages dense vector embeddings using Google Generative AI with batching and fallback."""
     def __init__(self, api_key: str):
         self.api_key = api_key
         self.client = None
+        self.last_query_used_neural = False
         if api_key and api_key not in ["your_gemini_api_key_here", "your_openai_api_key_here"] and GoogleGenerativeAIEmbeddings:
             try:
                 self.client = GoogleGenerativeAIEmbeddings(
@@ -74,24 +106,37 @@ class EmbeddingManager:
             except Exception as e:
                 print(f"[EMBEDDINGS INIT NOTICE] Google Generative AI Embeddings fallback active: {e}")
 
-    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+    def embed_documents(self, texts: List[str], batch_size: int = 20) -> List[List[float]]:
         if not texts:
             return []
         if self.client:
+            all_vectors: List[List[float]] = []
             try:
-                return self.client.embed_documents(texts)
+                for i in range(0, len(texts), batch_size):
+                    batch = texts[i:i + batch_size]
+                    try:
+                        vecs = self.client.embed_documents(batch)
+                    except Exception:
+                        time.sleep(0.6)
+                        vecs = self.client.embed_documents(batch)
+                    all_vectors.extend(vecs)
+                if len(all_vectors) == len(texts):
+                    return all_vectors
             except Exception as e:
                 print(f"[EMBEDDINGS API NOTICE] Online embedding failed ({e}); using deterministic vector generator.")
         return [self._generate_dense_vector(t) for t in texts]
 
     def embed_query(self, text: str) -> List[float]:
+        self.last_query_used_neural = False
         if not text:
             return [0.0] * 768
         if self.client:
             try:
-                return self.client.embed_query(text)
+                vec = self.client.embed_query(text)
+                self.last_query_used_neural = True
+                return vec
             except Exception as e:
-                print(f"[EMBEDDINGS API NOTICE] Online query embedding failed ({e}); using deterministic vector generator.")
+                print(f"[EMBEDDINGS API NOTICE] Online query embedding failed ({e}); falling back to keyword/deterministic search.")
         return self._generate_dense_vector(text)
 
     def _generate_dense_vector(self, text: str, dim: int = 768) -> List[float]:
@@ -312,7 +357,7 @@ class LangChainRAGStore:
         self.load_from_db()
 
     def load_from_db(self):
-        """Loads document metadata from database and self-heals ChromaDB if it lost index data."""
+        """Loads lightweight document metadata on startup; ChromaDB rebuilds lazily per document on first query."""
         try:
             db_docs = get_all_documents_db()
             for doc_item in db_docs:
@@ -328,13 +373,7 @@ class LangChainRAGStore:
                     "totalPages": total_pages,
                     "chunks_count": chunks_count
                 }
-            print(f"[VECTOR STORE] Loaded metadata for {len(self.documents_meta)} document(s).")
-
-            if self.chroma_db.is_available:
-                chroma_count = self.chroma_db.collection.count()
-                if chroma_count == 0 and len(self.documents_meta) > 0:
-                    print("[RENDER SELF-HEAL] ChromaDB has 0 vectors. Rebuilding index from durable MongoDB source of truth...")
-                    self.rebuild_index_from_db()
+            print(f"[VECTOR STORE] Loaded metadata for {len(self.documents_meta)} document(s) (lazy index mode).")
 
         except Exception as e:
             print("[VECTOR STORE] Error initializing vector store metadata:", e)
@@ -488,8 +527,55 @@ class LangChainRAGStore:
 
         # Generate embeddings for primary query and focused semantic keywords
         query_vectors = [self.embedding_manager.embed_query(query)]
+        used_neural = self.embedding_manager.last_query_used_neural
         if clean_semantic_query and clean_semantic_query.lower().strip() != clean_query:
             query_vectors.append(self.embedding_manager.embed_query(clean_semantic_query))
+            used_neural = used_neural or self.embedding_manager.last_query_used_neural
+
+        # If neural query embeddings failed, use MongoDB keyword fallback rather than mixing incompatible vector spaces
+        if not used_neural:
+            kw_records = keyword_search_chunks_db(
+                keywords=meaningful_tokens,
+                filename=filename_filter,
+                user_id=user_id,
+                limit=top_k,
+            )
+            kw_scored: List[Tuple[float, Document]] = []
+            for item in kw_records:
+                chunk_text = item.get("text", "")
+                chunk_lower = chunk_text.lower()
+                token_matches = sum(1 for tok in meaningful_tokens if tok in chunk_lower)
+                lexical_ratio = (token_matches / len(meaningful_tokens)) if meaningful_tokens else 0.0
+                phrase_boost = 0.25 if (clean_query in chunk_lower or (clean_semantic_query and clean_semantic_query.lower() in chunk_lower)) else 0.0
+                score = min(1.0, (lexical_ratio * 0.85) + phrase_boost)
+                if score >= min_threshold or phrase_boost > 0:
+                    doc = Document(
+                        page_content=chunk_text,
+                        metadata={
+                            "filename": item.get("filename"),
+                            "title": item.get("filename"),
+                            "user_id": item.get("user_id"),
+                            "page": item.get("page", 1),
+                            "chunk_index": item.get("chunk_index", 0),
+                            "word_count": item.get("word_count", len(chunk_text.split())),
+                        },
+                    )
+                    kw_scored.append((score, doc))
+            kw_scored.sort(key=lambda x: x[0], reverse=True)
+            return kw_scored[:top_k]
+
+        def _score_candidate(vec_sim: float, doc: Document) -> Optional[Tuple[float, Document]]:
+            chunk_lower = doc.page_content.lower()
+            token_matches = sum(1 for tok in meaningful_tokens if tok in chunk_lower)
+            lexical_ratio = (token_matches / len(meaningful_tokens)) if meaningful_tokens else 0.0
+            phrase_boost = 0.25 if (
+                clean_query in chunk_lower
+                or (clean_semantic_query and clean_semantic_query.lower() in chunk_lower)
+            ) else 0.0
+            combined_score = min(1.0, (vec_sim * 0.70) + (lexical_ratio * 0.20) + (phrase_boost * 0.10))
+            if combined_score >= min_threshold or phrase_boost > 0:
+                return (combined_score, doc)
+            return None
 
         chroma_candidates: Dict[str, Tuple[float, Document]] = {}
 
@@ -498,7 +584,7 @@ class LangChainRAGStore:
                 for q_vec in query_vectors:
                     res_list = self.chroma_db.query(
                         query_vector=q_vec,
-                        top_k=top_k,
+                        top_k=max(top_k, 6),
                         filename_filter=filename_filter,
                         user_id=user_id
                     )
@@ -509,7 +595,7 @@ class LangChainRAGStore:
             except Exception as e:
                 print(f"[CHROMADB SEARCH ERROR] {e}. Falling back to MongoDB.")
 
-        # If ChromaDB returned 0 results, check if MongoDB has chunks (e.g. Render spin-down recovery)
+        # Lazy self-healing if ChromaDB is empty after container restart/spin-down
         if not chroma_candidates and filename_filter and filename_filter != "all":
             db_chunks = get_all_chunks_with_embeddings_db(filename=filename_filter, user_id=user_id)
             if db_chunks:
@@ -519,7 +605,7 @@ class LangChainRAGStore:
                     for q_vec in query_vectors:
                         res_list = self.chroma_db.query(
                             query_vector=q_vec,
-                            top_k=top_k,
+                            top_k=max(top_k, 6),
                             filename_filter=filename_filter,
                             user_id=user_id
                         )
@@ -533,17 +619,9 @@ class LangChainRAGStore:
         if chroma_candidates:
             scored = []
             for vec_sim, doc in chroma_candidates.values():
-                chunk_lower = doc.page_content.lower()
-                token_matches = sum(1 for tok in meaningful_tokens if tok in chunk_lower)
-                lexical_ratio = (token_matches / len(meaningful_tokens)) if meaningful_tokens else 0.0
-
-                # Check phrase match using either clean query or focused semantic query
-                phrase_boost = 0.25 if (clean_query in chunk_lower or (clean_semantic_query and clean_semantic_query.lower() in chunk_lower)) else 0.0
-
-                combined_score = min(1.0, (vec_sim * 0.70) + (lexical_ratio * 0.20) + (phrase_boost * 0.10))
-                if combined_score >= min_threshold or phrase_boost > 0:
-                    scored.append((combined_score, doc))
-
+                item_scored = _score_candidate(vec_sim, doc)
+                if item_scored:
+                    scored.append(item_scored)
             scored.sort(key=lambda x: x[0], reverse=True)
             return scored[:top_k]
 
@@ -570,35 +648,56 @@ class LangChainRAGStore:
             if not doc_emb:
                 continue
 
-            # Compare against both query vector and semantic vector, pick highest
             vec_sim = cosine_similarity(primary_vec, doc_emb)
             if len(query_vectors) > 1:
                 alt_sim = cosine_similarity(query_vectors[1], doc_emb)
                 vec_sim = max(vec_sim, alt_sim)
 
             chunk_text = item.get("text", "")
-            chunk_lower = chunk_text.lower()
-            token_matches = sum(1 for tok in meaningful_tokens if tok in chunk_lower)
-            lexical_ratio = (token_matches / len(meaningful_tokens)) if meaningful_tokens else 0.0
-            phrase_boost = 0.25 if (clean_query in chunk_lower or (clean_semantic_query and clean_semantic_query.lower() in chunk_lower)) else 0.0
-
-            combined_score = min(1.0, (vec_sim * 0.70) + (lexical_ratio * 0.20) + (phrase_boost * 0.10))
-            if combined_score >= min_threshold or phrase_boost > 0:
-                doc = Document(
-                    page_content=chunk_text,
-                    metadata={
-                        "filename": item.get("filename"),
-                        "title": item.get("filename"),
-                        "user_id": item.get("user_id"),
-                        "page": item.get("page", 1),
-                        "chunk_index": item.get("chunk_index", 0),
-                        "word_count": item.get("word_count", len(chunk_text.split()))
-                    }
-                )
-                fallback_scored.append((combined_score, doc))
+            doc = Document(
+                page_content=chunk_text,
+                metadata={
+                    "filename": item.get("filename"),
+                    "title": item.get("filename"),
+                    "user_id": item.get("user_id"),
+                    "page": item.get("page", 1),
+                    "chunk_index": item.get("chunk_index", 0),
+                    "word_count": item.get("word_count", len(chunk_text.split()))
+                }
+            )
+            item_scored = _score_candidate(vec_sim, doc)
+            if item_scored:
+                fallback_scored.append(item_scored)
 
         fallback_scored.sort(key=lambda x: x[0], reverse=True)
         return fallback_scored[:top_k]
+
+    def _build_merged_context(self, scored_docs: List[Tuple[float, Document]]) -> Tuple[str, List[str]]:
+        """Sort retrieved chunks by (filename, page, chunk_index) and merge adjacent same-page snippets."""
+        ordered = sorted(
+            [doc for _, doc in scored_docs],
+            key=lambda d: (
+                str(d.metadata.get("filename") or ""),
+                int(d.metadata.get("page") or 1),
+                int(d.metadata.get("chunk_index") or 0),
+            ),
+        )
+        merged_blocks: List[str] = []
+        matched_files: List[str] = []
+        seen_texts = set()
+
+        for doc in ordered:
+            text = doc.page_content.strip()
+            if not text or text in seen_texts:
+                continue
+            seen_texts.add(text)
+            fn = str(doc.metadata.get("filename") or "Document")
+            pg = doc.metadata.get("page", 1)
+            if fn not in matched_files:
+                matched_files.append(fn)
+            merged_blocks.append(f"[{fn} | Page {pg}]:\n{text}")
+
+        return "\n\n".join(merged_blocks), matched_files
 
     def _identify_request_type(self, query: str, active_filename: Optional[str]) -> Tuple[str, Dict[str, Any]]:
         """
@@ -744,17 +843,55 @@ class LangChainRAGStore:
         if not words:
             return True
 
-        greetings = {
+        # Exact multi-word greetings or standalone single-word acknowledgements
+        exact_greetings = {
             'hi', 'hello', 'hey', 'greetings', 'good morning', 'good afternoon', 'good evening',
             'howdy', 'hola', 'sup', 'yo', 'thanks', 'thank you', 'thx', 'bye', 'goodbye',
-            'who are you', 'what is your name', 'how are you', 'what can you do', 'help', 'test',
-            'nice to meet you', 'ok', 'okay', 'great', 'awesome', 'thank u', 'thnk u'
+            'who are you', 'what is your name', 'how are you', 'what can you do',
+            'nice to meet you', 'thank u', 'thnk u',
+            'ok', 'okay', 'great', 'awesome', 'help', 'test', 'ok thanks', 'okay thanks',
+            'ok thank you', 'great thanks', 'hi there', 'hello there', 'hey there',
         }
-
-        if clean in greetings or (len(words) <= 3 and any(w in greetings for w in words)):
+        if clean in exact_greetings:
             return True
 
-        return False
+        # Only treat short multi-word messages as greetings if ALL words are greeting/filler words
+        pure_greeting_words = {
+            'hi', 'hello', 'hey', 'greetings', 'howdy', 'hola', 'sup', 'yo',
+            'thanks', 'thank', 'you', 'u', 'thx', 'thnk', 'bye', 'goodbye',
+            'ok', 'okay', 'great', 'awesome', 'there', 'morning', 'afternoon', 'evening', 'good'
+        }
+        return len(words) <= 3 and all(w in pure_greeting_words for w in words)
+
+    def _build_history_messages(
+        self,
+        chat_history: Optional[List[Dict[str, Any]]],
+        max_messages: int = 8,
+        max_chars_per_msg: int = 1200,
+    ) -> List[Any]:
+        """Convert frontend chat_history into clean native LangChain HumanMessage/AIMessage turns."""
+        if not chat_history:
+            return []
+
+        noise_prefixes = (
+            "❌",
+            "⚠️",
+            "📄 **Document indexed:**",
+            "I couldn't find enough information in ",
+            "Understood! I will keep focusing strictly on ",
+        )
+        turns: List[Any] = []
+        for msg in chat_history[-(max_messages + 4):]:
+            text = _extract_llm_text(msg.get("text", "")).strip()
+            if not text or any(text.startswith(p) for p in noise_prefixes):
+                continue
+            if len(text) > max_chars_per_msg:
+                text = text[:max_chars_per_msg] + "..."
+            if msg.get("sender") == "user":
+                turns.append(HumanMessage(content=text))
+            else:
+                turns.append(AIMessage(content=text))
+        return turns[-max_messages:]
 
     def _get_document_metadata(self, filename: str, user_id: Optional[Any] = None) -> Dict[str, Any]:
         """Fetch metadata for the active document from cache or MongoDB."""
@@ -832,7 +969,7 @@ class LangChainRAGStore:
         query: str,
         filename: str,
         llm: ChatGoogleGenerativeAI,
-        formatted_history_text: str,
+        history_msgs: List[Any],
         user_id: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Answers common questions about the active document directly using metadata without vector search."""
@@ -856,10 +993,7 @@ class LangChainRAGStore:
             "- Generate interactive multiple-choice quizzes (via the Quiz tab).\n"
             "- Explain difficult concepts or give study tips.\n"
         )
-        messages = [
-            SystemMessage(content=system_instruction + ("\n" + formatted_history_text if formatted_history_text else "")),
-            HumanMessage(content=query)
-        ]
+        messages = [SystemMessage(content=system_instruction), *history_msgs, HumanMessage(content=query)]
         try:
             res = llm.invoke(messages)
             answer_text = _extract_llm_text(res)
@@ -881,57 +1015,58 @@ class LangChainRAGStore:
     def _contextualize_query(
         self,
         query: str,
-        chat_history: List[Dict[str, Any]],
+        history_msgs: List[Any],
         llm: ChatGoogleGenerativeAI,
         filename_filter: Optional[str] = None
     ) -> Tuple[str, str]:
         """
         Contextualizes user queries by:
         1. Resolving shortcuts ('here', 'in here', 'this doc') to the active document.
-        2. Rephrasing follow-up questions using recent chat history when pronouns are detected.
+        2. Rephrasing follow-up questions using recent chat history only when dependent references exist.
         Returns: (resolved_query, clean_semantic_query)
         """
         resolved_query, clean_semantic = self._resolve_document_shortcuts(query, filename_filter)
 
-        if not chat_history:
+        if not history_msgs:
             return resolved_query, clean_semantic
 
-        formatted_history = []
-        for msg in chat_history[-6:]:
-            role = "User" if msg.get("sender") == "user" else "Assistant"
-            text = str(msg.get("text", "")).strip()
-            if text and not text.startswith("❌") and not text.startswith("⚠️"):
-                if role == "Assistant" and len(text) > 250:
-                    text = text[:250] + "..."
-                formatted_history.append(f"{role}: {text}")
-
-        if not formatted_history:
-            return resolved_query, clean_semantic
-
-        pronouns = [
-            r'\bit\b', r'\bthis\b', r'\bthat\b', r'\bthey\b', r'\bthem\b', r'\bthese\b',
-            r'\bthose\b', r'\bits\b', r'\bwhy\b', r'\bhow\b', r'\bwhat about\b', r'\bmore\b',
-            r'\bexplain\b', r'\badvantage\b', r'\bdisadvantage\b', r'\bbenefit\b',
-            r'\bhere\b', r'\bin here\b', r'\babove\b', r'\bfrom here\b'
+        follow_up_patterns = [
+            r'\b(it|its|this|that|they|them|these|those|such)\b',
+            r'\b(above|previous|earlier|last\s+one|second\s+one|first\s+one|point\s+\d+|step\s+\d+)\b',
+            r'\b(more|elaborate|simplify|clarify|continue|expand|example|examples|compare|difference)\b',
+            r'\b(why|how\s+does|how\s+is|what\s+about|and\s+what)\b',
+            r'\b(here|in\s+here|from\s+here)\b',
         ]
-        needs_context = any(re.search(p, query.lower()) for p in pronouns) or len(query.split()) <= 4
-
+        needs_context = any(re.search(p, query.lower()) for p in follow_up_patterns)
         if not needs_context:
             return resolved_query, clean_semantic
 
+        formatted_history = []
+        for msg in history_msgs[-6:]:
+            role = "User" if isinstance(msg, HumanMessage) else "Assistant"
+            text = str(msg.content).strip()
+            if len(text) > 800:
+                text = text[:800] + "..."
+            formatted_history.append(f"{role}: {text}")
+
         history_str = "\n".join(formatted_history)
-        doc_note = f"The student is actively reading the study document '{filename_filter}'. Shortcuts like 'here', 'this', 'it' refer to this document." if filename_filter else ""
+        doc_note = (
+            f"The student is actively reading the study document '{filename_filter}'. "
+            "Shortcuts like 'here', 'this', 'it' refer to this document or the previous discussion."
+            if filename_filter else
+            "Resolve pronouns and follow-up references using the conversation history."
+        )
         prompt_text = (
-            "Given the following conversation history and a student's follow-up question, rephrase the follow-up question into a clear standalone search query that can be understood without the conversation history. "
+            "Given the conversation history and a student's follow-up question, rewrite the follow-up into a clear standalone question/search query. "
             f"{doc_note}\n"
-            "Do NOT answer the question. Only output the reformulated standalone search query.\n\n"
+            "Do NOT answer the question. Only output the rewritten standalone query.\n\n"
             f"Conversation History:\n{history_str}\n\n"
             f"Follow-Up Question: {query}\n\n"
             "Standalone Query:"
         )
 
         try:
-            res = llm.invoke(prompt_text)
+            res = llm.invoke([HumanMessage(content=prompt_text)])
             rephrased = _extract_llm_text(res).strip()
             if rephrased and len(rephrased) > 2:
                 rephrased = rephrased.strip('"\'')
@@ -973,22 +1108,9 @@ class LangChainRAGStore:
                 "notFoundInDoc": False
             }
 
-        llm = ChatGoogleGenerativeAI(model=model_name, google_api_key=api_key, temperature=0.2)
+        llm = _get_llm(api_key, model_name, temperature=0.2)
         is_doc_specific = bool(filename_filter and filename_filter != "all")
-
-        # Format recent conversation history for prompt inclusion
-        formatted_history_text = ""
-        if chat_history:
-            history_lines = []
-            for msg in (chat_history or [])[-6:]:
-                role = "Human" if msg.get("sender") == "user" else "Assistant"
-                text = str(msg.get("text", "")).strip()
-                if text and not text.startswith("❌") and not text.startswith("⚠️"):
-                    if role == "Assistant" and len(text) > 300:
-                        text = text[:300] + "..."
-                    history_lines.append(f"{role}: {text}")
-            if history_lines:
-                formatted_history_text = "=== RECENT CONVERSATION HISTORY ===\n" + "\n".join(history_lines) + "\n\n"
+        history_msgs = self._build_history_messages(chat_history)
 
         # 0. Check Greeting
         if self._is_greeting(query):
@@ -997,10 +1119,7 @@ class LangChainRAGStore:
                 f"You are a warm, polite, and helpful AI Study Assistant{doc_ctx}. "
                 "Respond warmly, politely, and concisely to the user's greeting, and offer to help them with their questions or study material."
             )
-            messages = [
-                SystemMessage(content=system_instruction + ("\n\n" + formatted_history_text if formatted_history_text else "")),
-                HumanMessage(content=query)
-            ]
+            messages = [SystemMessage(content=system_instruction), *history_msgs, HumanMessage(content=query)]
             try:
                 res = llm.invoke(messages)
                 answer_text = _extract_llm_text(res)
@@ -1021,7 +1140,7 @@ class LangChainRAGStore:
                 query=query,
                 filename=filename_filter,
                 llm=llm,
-                formatted_history_text=formatted_history_text,
+                history_msgs=history_msgs,
                 user_id=user_id
             )
 
@@ -1039,47 +1158,61 @@ class LangChainRAGStore:
         # 2. Contextualize query and resolve shortcuts ('here', 'in here', 'this doc')
         resolved_search_query, clean_semantic_query = self._contextualize_query(
             query=query,
-            chat_history=chat_history or [],
+            history_msgs=history_msgs,
             llm=llm,
-            filename_filter=filename_filter
+            filename_filter=filename_filter if is_doc_specific else None
         )
 
-        # 3. Flow B: Question Request Flow using ChromaDB Vector Index (with User Isolation)
-        scored_docs = self.search_relevant_documents_with_scores(
-            query=resolved_search_query,
-            top_k=4,
-            subject_filter=subject_filter,
-            filename_filter=filename_filter,
-            min_threshold=0.30,
-            user_id=user_id,
-            clean_semantic_query=clean_semantic_query
-        )
-
-        has_evidence = len(scored_docs) > 0 and scored_docs[0][0] >= 0.30
-
-        if has_evidence:
-            relevant_docs = [doc for score, doc in scored_docs]
-
-            system_instruction = (
-                f"You are an AI Study Assistant helping a student with the study document **`{filename_filter}`**.\n\n"
-                "CRITICAL INSTRUCTIONS ON STUDENT SHORTCUTS & REFERENCES:\n"
-                "- The student is actively reading this document right now. When the student refers to 'here', 'in here', 'from here', 'this', 'it', 'above', 'this doc', or 'the document', "
-                f"they are specifically referring to the provided study material from **`{filename_filter}`**.\n"
-                "- For example, 'what are the tools used here' means 'what tools are mentioned or used in this study document'.\n"
-                "- Answer the student's question accurately, clearly, and concisely based strictly on the provided study material context.\n"
-                "- Maintain full continuity with recent conversation when answering follow-up questions.\n"
-                "- Carefully verify whether the provided study material context contains the answer to the question.\n"
-                "- Only output '[NOT_IN_DOC]' if the provided study material context genuinely contains NO information whatsoever about the requested topic."
+        # 3. Flow B: Mode-aware RAG retrieval (Doc Chat: 0.33, Global Chat: 0.52)
+        retrieval_threshold = 0.33 if is_doc_specific else 0.52
+        scored_docs = []
+        if not (is_doc_specific and allow_general):
+            scored_docs = self.search_relevant_documents_with_scores(
+                query=resolved_search_query,
+                top_k=4,
+                subject_filter=subject_filter,
+                filename_filter=filename_filter if is_doc_specific else None,
+                min_threshold=retrieval_threshold,
+                user_id=user_id,
+                clean_semantic_query=clean_semantic_query
             )
 
-            context_text = "\n\n".join(doc.page_content for doc in relevant_docs)
+        has_evidence = len(scored_docs) > 0 and scored_docs[0][0] >= retrieval_threshold
+
+        if has_evidence:
+            context_text, matched_files = self._build_merged_context(scored_docs)
+            if is_doc_specific:
+                target_label = f"the study document **`{filename_filter}`**"
+                shortcut_rule = (
+                    f"- When the student refers to 'here', 'in here', 'this', 'it', 'above', or 'the document', "
+                    f"they mean **`{filename_filter}`**.\n"
+                    "- Only output '[NOT_IN_DOC]' if the provided study material context genuinely contains NO information whatsoever about the requested topic."
+                )
+            else:
+                files_str = ", ".join(f"**`{fn}`**" for fn in matched_files) if matched_files else "the student's uploaded study documents"
+                target_label = f"the student's uploaded study materials ({files_str})"
+                shortcut_rule = (
+                    "- Base your answer on the provided study material context and clearly reference which document/page supports each point.\n"
+                    "- If the provided excerpts only partially answer the question, answer what is supported and clearly supplement or clarify using general knowledge."
+                )
+
+            system_instruction = (
+                f"You are an AI Study Assistant helping a student with {target_label}.\n\n"
+                "INSTRUCTIONS:\n"
+                "- Answer accurately, clearly, and concisely using the retrieved study material context and the ongoing conversation.\n"
+                "- Maintain full continuity with previous questions and answers when answering consecutive follow-up questions.\n"
+                f"{shortcut_rule}\n\n"
+                "=== RETRIEVED STUDY MATERIAL CONTEXT ===\n"
+                f"{context_text}"
+            )
+
             messages = [
-                SystemMessage(content=system_instruction + "\n\n" + formatted_history_text + "=== RETRIEVED STUDY MATERIAL CONTEXT (CHROMADB VECTORS) ===\n" + context_text),
-                HumanMessage(content=resolved_search_query)
+                SystemMessage(content=system_instruction),
+                *history_msgs,
+                HumanMessage(content=resolved_search_query),
             ]
 
             try:
-                # Pass resolved query so the model clearly interprets 'here' as 'in this document'
                 res_answer = llm.invoke(messages)
                 answer_text = _extract_llm_text(res_answer)
             except Exception as e:
@@ -1145,13 +1278,14 @@ class LangChainRAGStore:
                 }
 
             system_instruction = (
-                "You are an AI Study Assistant. Answer the student's question accurately, clearly, and comprehensively using recent conversation history and your general knowledge. "
-                "Maintain full continuity with previous questions and answers when answering follow-up questions. "
+                "You are an AI Study Assistant. Answer the student's question accurately, clearly, and comprehensively using the ongoing conversation history and your general knowledge. "
+                "Maintain full continuity with previous questions and answers so consecutive follow-ups stay directly connected to the topic above. "
                 "Use LaTeX math formatting ($...$ or $$...$$) where relevant."
             )
             messages = [
-                SystemMessage(content=system_instruction + ("\n\n" + formatted_history_text if formatted_history_text else "")),
-                HumanMessage(content=query)
+                SystemMessage(content=system_instruction),
+                *history_msgs,
+                HumanMessage(content=resolved_search_query),
             ]
 
             try:
@@ -1188,15 +1322,21 @@ class LangChainRAGStore:
             return {"status": "error", "message": "Gemini API key is missing in backend env configuration (.env.local / .env.cloud)."}
 
         db_chunks = get_document_chunks_from_db(filename, user_id=user_id)
-        matching_chunks = [c["text"] for c in db_chunks]
-
-        if not matching_chunks:
+        if not db_chunks:
             return {"status": "error", "message": f"No content found in database for document '{filename}'"}
 
-        combined_text = "\n\n".join(matching_chunks)
-        words = combined_text.split()
-        if len(words) > 10000:
-            combined_text = " ".join(words[:10000]) + "\n...[truncated for quiz generation]"
+        # Evenly sample across the full document for large PDFs so all chapters/sections are covered
+        max_quiz_chars = 28000
+        selected_chunks = db_chunks
+        total_chars = sum(len(c.get("text", "")) for c in db_chunks)
+        if total_chars > max_quiz_chars and len(db_chunks) > 12:
+            target_count = max(10, min(24, max_quiz_chars // max(1, total_chars // len(db_chunks))))
+            step = len(db_chunks) / target_count
+            selected_chunks = [db_chunks[int(i * step)] for i in range(target_count)]
+
+        combined_text = "\n\n".join(
+            f"[Page {c.get('page', 1)}]: {c['text']}" for c in selected_chunks
+        )[:max_quiz_chars]
 
         system_prompt = (
             f"You are an expert AI quiz author and educator. Generate a high-quality, comprehensive multiple-choice quiz (MCQ) "
@@ -1204,43 +1344,45 @@ class LangChainRAGStore:
             f"Requirements:\n"
             f"- Number of Questions: EXACTLY {num_questions}\n"
             f"- Difficulty Level: {difficulty}\n"
-            f"- Output MUST be valid JSON only. Do not include markdown codeblocks or raw text outside the JSON object.\n"
-            f"- Structure:\n"
-            "{\n"
-            f'  "title": "Quiz on {filename}",\n'
-            '  "questions": [\n'
-            '    {\n'
-            '      "id": 1,\n'
-            '      "question": "Question text here...",\n'
-            '      "options": ["Option A", "Option B", "Option C", "Option D"],\n'
-            '      "correct_answer": "Option A",\n'
-            '      "explanation": "Detailed explanation based on the document text."\n'
-            '    }\n'
-            '  ]\n'
-            "}\n\n"
-            f"Make sure every question has 4 distinct options, and correct_answer EXACTLY matches one of the 4 strings in options."
+            f"- Make sure every question has 4 distinct options, and correct_answer EXACTLY matches one of the 4 strings in options."
         )
 
-        llm = ChatGoogleGenerativeAI(model=model_name, google_api_key=api_key, temperature=0.3)
+        llm = _get_llm(api_key, model_name, temperature=0.3)
         messages = [
             SystemMessage(content=system_prompt),
             HumanMessage(content=f"STUDY DOCUMENT CONTENT:\n\n{combined_text}")
         ]
 
         try:
-            res = llm.invoke(messages)
-            raw_response = _extract_llm_text(res)
+            quiz_data: Optional[Dict[str, Any]] = None
+            try:
+                structured_llm = llm.with_structured_output(QuizPayloadSchema)
+                structured_res = structured_llm.invoke(messages)
+                if structured_res:
+                    quiz_data = structured_res.model_dump() if hasattr(structured_res, "model_dump") else dict(structured_res)
+            except Exception as struct_err:
+                print(f"[QUIZ STRUCTURED OUTPUT FALLBACK] {struct_err}")
 
-            clean_json = raw_response.strip()
-            if "```" in clean_json:
-                match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', clean_json)
-                if match:
-                    clean_json = match.group(1).strip()
-                else:
-                    clean_json = re.sub(r'^```(?:json)?\s*', '', clean_json, flags=re.MULTILINE)
-                    clean_json = re.sub(r'\s*```$', '', clean_json, flags=re.MULTILINE)
+            if not quiz_data:
+                json_fallback_prompt = (
+                    system_prompt
+                    + "\n- Output MUST be valid JSON only with keys 'title' and 'questions' "
+                      "(each having 'id', 'question', 'options', 'correct_answer', 'explanation')."
+                )
+                res = llm.invoke([
+                    SystemMessage(content=json_fallback_prompt),
+                    HumanMessage(content=f"STUDY DOCUMENT CONTENT:\n\n{combined_text}")
+                ])
+                clean_json = _extract_llm_text(res).strip()
+                if "```" in clean_json:
+                    match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', clean_json)
+                    if match:
+                        clean_json = match.group(1).strip()
+                    else:
+                        clean_json = re.sub(r'^```(?:json)?\s*', '', clean_json, flags=re.MULTILINE)
+                        clean_json = re.sub(r'\s*```$', '', clean_json, flags=re.MULTILINE)
+                quiz_data = json.loads(clean_json)
 
-            quiz_data = json.loads(clean_json)
             raw_qs = quiz_data.get("questions", [])
 
             sanitized_questions = []
