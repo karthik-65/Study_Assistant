@@ -1,5 +1,6 @@
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Depends
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 from app.pdf_processor import DocumentProcessor
@@ -34,10 +35,23 @@ app = FastAPI(title="Study Assistant LangChain RAG Backend API with MongoDB & Au
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    origin = request.headers.get("origin") or "*"
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Internal server error: {str(exc)}"},
+        headers={
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Methods": "*",
+            "Access-Control-Allow-Headers": "*",
+        },
+    )
 
 @app.on_event("startup")
 def on_startup():
@@ -245,24 +259,29 @@ async def upload_document(
 
 @app.post("/api/query")
 def query_rag(req: QueryRequest, user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
-    result = rag_store.run_langchain_rag_chain(
-        query=req.query,
-        subject_filter=req.subject,
-        filename_filter=req.filename,
-        allow_general=req.allow_general or False,
-        chat_history=req.chat_history or [],
-        user_id=user_id
-    )
+    try:
+        user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+        result = rag_store.run_langchain_rag_chain(
+            query=req.query,
+            subject_filter=req.subject,
+            filename_filter=req.filename,
+            allow_general=req.allow_general or False,
+            chat_history=req.chat_history or [],
+            user_id=user_id
+        )
 
-    return {
-        "query": req.query,
-        "answerText": result["answerText"],
-        "sources": result["sources"],
-        "consentRequired": result.get("consentRequired", False),
-        "notFoundInDoc": result.get("notFoundInDoc", False),
-        "retrieved_docs_count": result.get("retrieved_docs_count", 0)
-    }
+        return {
+            "query": req.query,
+            "answerText": result["answerText"],
+            "sources": result["sources"],
+            "consentRequired": result.get("consentRequired", False),
+            "notFoundInDoc": result.get("notFoundInDoc", False),
+            "retrieved_docs_count": result.get("retrieved_docs_count", 0)
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Query processing error: {str(e)}")
 
 @app.get("/api/documents")
 def get_documents(user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):

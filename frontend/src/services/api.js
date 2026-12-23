@@ -164,6 +164,16 @@ export async function uploadDocument(file, subject = 'General') {
   return await res.json();
 }
 
+export function normalizeTextContent(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    return value
+      .map(item => (typeof item === 'string' ? item : (item?.text ?? item?.content ?? '')))
+      .join('');
+  }
+  return value == null ? '' : String(value);
+}
+
 export async function askBackendRAG({ query, subjectFilter = 'all', filenameFilter = null, allowGeneral = false, chatHistory = [] }) {
   const res = await fetch(`${API_BASE_URL}/query`, {
     method: 'POST',
@@ -174,11 +184,28 @@ export async function askBackendRAG({ query, subjectFilter = 'all', filenameFilt
       filename: filenameFilter,
       top_k: 4,
       allow_general: allowGeneral,
-      chat_history: chatHistory
+      chat_history: (chatHistory || []).map(m => ({
+        sender: m.sender,
+        text: normalizeTextContent(m.text)
+      }))
     })
   });
   checkAuthResponse(res);
-  return await res.json();
+  if (!res.ok) {
+    let errMsg = `Backend request failed (${res.status})`;
+    try {
+      const errData = await res.json();
+      if (errData?.detail) errMsg = errData.detail;
+    } catch {
+      // Non-JSON error (e.g. Render 502 while waking up)
+    }
+    throw new Error(errMsg);
+  }
+  const data = await res.json();
+  if (data && data.answerText !== undefined) {
+    data.answerText = normalizeTextContent(data.answerText);
+  }
+  return data;
 }
 
 export async function fetchChunks(filename) {
@@ -217,11 +244,11 @@ export async function saveChatMessage(docKey, message) {
       method: 'POST',
       headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
-        id: message.id,
-        doc_key: docKey,
-        sender: message.sender,
-        text: message.text,
-        sources: message.sources || [],
+        id: String(message.id),
+        doc_key: String(docKey || 'all'),
+        sender: String(message.sender || 'assistant'),
+        text: normalizeTextContent(message.text),
+        sources: Array.isArray(message.sources) ? message.sources : [],
         type: message.type || null,
         fileData: message.fileData || null
       })

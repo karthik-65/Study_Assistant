@@ -14,7 +14,7 @@ import {
   BookOpen
 } from 'lucide-react';
 import katex from 'katex';
-import { askBackendRAG, uploadDocument } from '../../services/api';
+import { askBackendRAG, uploadDocument, normalizeTextContent } from '../../services/api';
 
 export default function ChatView({
   activeDoc,
@@ -136,7 +136,7 @@ export default function ChatView({
       const botMsg = {
         id: `bot_${Date.now()}`,
         sender: 'assistant',
-        text: response.answerText || response.answer || "No response received.",
+        text: normalizeTextContent(response.answerText || response.answer) || "No response received.",
         sources: response.sources || [],
         consentRequired: response.consentRequired || false,
         notFoundInDoc: response.notFoundInDoc || false,
@@ -150,7 +150,7 @@ export default function ChatView({
       if (onAddMessage) onAddMessage({
         id: `err_${Date.now()}`,
         sender: 'assistant',
-        text: '❌ Could not connect to Python RAG Backend (`http://localhost:8000`). Please ensure `python run.py` is running!',
+        text: `❌ ${err.message || 'Could not reach the backend server. Please wait a few seconds if the server is waking up and try again.'}`,
         sources: []
       }, docKeyToSend);
     } finally {
@@ -179,7 +179,7 @@ export default function ChatView({
       return;
     }
 
-    const cleanText = text.replace(/[#*$`]/g, '');
+    const cleanText = normalizeTextContent(text).replace(/[#*$`]/g, '');
     const utterance = new SpeechSynthesisUtterance(cleanText);
     utterance.onend = () => setIsSpeaking(false);
     utterance.onerror = () => setIsSpeaking(false);
@@ -188,9 +188,10 @@ export default function ChatView({
   };
 
   const renderFormattedMarkdown = (content) => {
-    if (!content) return null;
+    const safeContent = normalizeTextContent(content);
+    if (!safeContent) return null;
 
-    const parts = content.split(/(\$\$[\s\S]*?\$\$|\$[^$\n]+\$)/g);
+    const parts = safeContent.split(/(\$\$[\s\S]*?\$\$|\$[^$\n]+\$)/g);
 
     return parts.map((part, idx) => {
       if (part.startsWith('$$') && part.endsWith('$$')) {

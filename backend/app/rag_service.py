@@ -42,6 +42,25 @@ STOPWORDS = {
 }
 
 
+def _extract_llm_text(res: Any) -> str:
+    """Normalize LangChain/Gemini response content (str or list of content blocks) into a plain string."""
+    content = res.content if hasattr(res, "content") else res
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                if isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                elif isinstance(item.get("content"), str):
+                    parts.append(item["content"])
+        return "".join(parts)
+    return str(content) if content is not None else ""
+
+
 class EmbeddingManager:
     """Manages dense vector embeddings using Google Generative AI with a deterministic fallback."""
     def __init__(self, api_key: str):
@@ -590,14 +609,13 @@ class LangChainRAGStore:
         clean = query.lower().strip()
 
         summary_patterns = [
-            r'\bsummariz(e|ation|ing)\b',
-            r'\bgive\s+(me\s+)?(a\s+)?summary\b',
-            r'\boverview\s+of\s+(this|the|here|it)\b',
-            r'\bwhat\s+is\s+(this|here|it)\s+about\b',
+            r'\bsummar(y|iz(e|ation|ing)|is(e|ation|ing))\b',
+            r'\boverview\b',
+            r'\bwhat\s+is\s+(this|the|here|it)(\s+(doc|document|pdf|file))?\s+about\b',
             r'\bwhat\s+is\s+(in\s+here|written\s+here|covered\s+here|given\s+here)\b',
             r'\bbrief\s+of\s+(this|the|here|it)\b',
-            r'\bmain\s+points\s+of\s+(this|the|here|it)\b',
-            r'\bkey\s+takeaways\s+from\s+(this|the|here|it)\b'
+            r'\bmain\s+points\s+(of|from)\s+(this|the|here|it)\b',
+            r'\bkey\s+takeaways\s+(of|from)\s+(this|the|here|it)\b'
         ]
 
         is_summary = any(re.search(pat, clean) for pat in summary_patterns)
@@ -660,7 +678,7 @@ class LangChainRAGStore:
             chain = summary_prompt | llm
             try:
                 res = chain.invoke({})
-                summary_text = res.content if hasattr(res, 'content') else str(res)
+                summary_text = _extract_llm_text(res)
             except Exception as e:
                 summary_text = f"❌ Error generating summary: {str(e)}"
         else:
@@ -679,7 +697,7 @@ class LangChainRAGStore:
                 ])
                 try:
                     res_sec = (sec_prompt | llm).invoke({})
-                    sec_text = res_sec.content if hasattr(res_sec, 'content') else str(res_sec)
+                    sec_text = _extract_llm_text(res_sec)
                     section_summaries.append(f"### Section: Pages {page_start}–{page_end}\n{sec_text}")
                 except Exception:
                     continue
@@ -698,7 +716,7 @@ class LangChainRAGStore:
             ])
             try:
                 final_res = (final_prompt | llm).invoke({})
-                summary_text = final_res.content if hasattr(final_res, 'content') else str(final_res)
+                summary_text = _extract_llm_text(final_res)
             except Exception as e:
                 summary_text = f"❌ Error synthesizing document summary: {str(e)}"
 
@@ -739,6 +757,128 @@ class LangChainRAGStore:
             return True
 
         return False
+
+    def _get_document_metadata(self, filename: str, user_id: Optional[Any] = None) -> Dict[str, Any]:
+        """Fetch metadata for the active document from cache or MongoDB."""
+        meta = self.documents_meta.get(filename)
+        if not meta:
+            try:
+                all_docs = get_all_documents_db(user_id=user_id)
+                for doc in all_docs:
+                    doc_name = doc.get("title") or doc.get("doc_id")
+                    if doc_name:
+                        self.documents_meta[doc_name] = {
+                            "doc_id": doc_name,
+                            "title": doc_name,
+                            "subject": doc.get("subject", "General"),
+                            "totalPages": doc.get("totalPages", 1),
+                            "chunks_count": doc.get("chunks_count", 0),
+                        }
+                meta = self.documents_meta.get(filename)
+            except Exception as e:
+                print(f"[METADATA LOOKUP NOTICE] Could not load metadata for '{filename}': {e}")
+
+        if meta:
+            return meta
+        return {
+            "doc_id": filename,
+            "title": filename,
+            "subject": "General",
+            "totalPages": "Unknown",
+            "chunks_count": "Unknown",
+        }
+
+    def _is_common_doc_question(self, query: str) -> bool:
+        """
+        Detects common meta/conversational/capability questions about the active document
+        that should be answered directly without running vector search on document chunks.
+        """
+        clean = re.sub(r'[^\w\s]', ' ', query.lower())
+        clean = re.sub(r'\s+', ' ', clean).strip()
+        if not clean:
+            return False
+
+        # Never bypass doc search/summary if user asks for summary, specific content, or chapter/page number
+        if re.search(r'\bsummar(y|iz(e|ing|ation)|is(e|ing|ation))\b|\boverview\b|\btakeaways\b|\bmain points\b|\bbrief\b', clean):
+            return False
+        if re.search(r'\b(page|chapter|unit|section|topic)\s+\d+\b', clean):
+            return False
+        if re.search(r'\bsay about\b|\bmentioned about\b|\baccording to\b', clean):
+            return False
+
+        common_doc_patterns = [
+            # Document name / title / identity
+            r'\b(what|which)\s+(is\s+)?(the\s+)?(name|title)\s+of\s+(this|the)\s+(doc|document|file|pdf)\b',
+            r'\bwhat\s+(doc|document|file|pdf)\s+(is\s+this|am\s+i\s+(reading|viewing|opening|on|in)|is\s+open)\b',
+            r'\bwhich\s+(doc|document|file|pdf)\s+(is\s+this|is\s+open)\b',
+            r'^(this\s+)?(doc|document|file|pdf)\s+(name|title)$',
+            # Page count / chunks / subject / file metadata
+            r'\bhow\s+many\s+(pages|chunks)\b',
+            r'\b(number\s+of|total|count\s+of)\s+(pages|chunks)\b',
+            r'\b(page|chunk)\s+count\b',
+            r'\bhow\s+long\s+is\s+(this|the)\s+(doc|document|file|pdf)\b',
+            r'\bwhat\s+(is\s+the\s+)?subject\s+(of\s+)?(this|the)\s+(doc|document|file|pdf)\b',
+            r'\b(doc|document|file|pdf)\s+(info|information|details|metadata|stats)\b',
+            # Document readiness / assistant capabilities / study guidance
+            r'\b(is|has)\s+(this|the)\s+(doc|document|file|pdf)\s+(loaded|uploaded|indexed|ready)\b',
+            r'\b(can|do)\s+you\s+(read|see|access|have)\s+(this|the)\s+(doc|document|file|pdf)\b',
+            r'\bwhat\s+(?:(?:kind\s+of\s+|type\s+of\s+)?questions\s+)?(?:can|could|should)\s+(?:you|i)\s+(?:do|ask)\s+(?:with|about|for|from)\s+(?:this|the|here)\b',
+            r'\bhow\s+(?:can|could|do|should)\s+(?:you|i)\s+(?:help|use|study)\s+(?:me\s+)?(?:with\s+)?(?:this|the)?\s*(?:doc|document|file|pdf)?\b',
+            r'\b(suggest|give\s+me|what\s+are)\s+(some\s+)?(sample\s+)?(questions|study\s+tips)\b',
+            r'\b(can\s+you|how\s+(do|to))\s+(generate|create|make)\s+(a\s+)?(quiz|test|mcqs?)\b',
+        ]
+        return any(re.search(pat, clean) for pat in common_doc_patterns)
+
+    def _answer_common_doc_question(
+        self,
+        query: str,
+        filename: str,
+        llm: ChatGoogleGenerativeAI,
+        formatted_history_text: str,
+        user_id: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Answers common questions about the active document directly using metadata without vector search."""
+        meta = self._get_document_metadata(filename, user_id=user_id)
+        doc_title = meta.get("title") or filename
+        subject = meta.get("subject") or "General"
+        total_pages = meta.get("totalPages", "Unknown")
+        chunks_count = meta.get("chunks_count", "Unknown")
+
+        system_instruction = (
+            "You are a helpful AI Study Assistant. The student is asking a common/general question about their active document.\n"
+            "Answer directly, clearly, and concisely using the document metadata and capabilities below—do NOT pretend to search document text.\n\n"
+            f"=== ACTIVE DOCUMENT METADATA ===\n"
+            f"- Document Name: {doc_title}\n"
+            f"- Subject: {subject}\n"
+            f"- Total Pages: {total_pages}\n"
+            f"- Indexed Chunks: {chunks_count}\n\n"
+            "=== WHAT YOU CAN DO WITH THIS DOCUMENT ===\n"
+            "- Summarize the full document or a specific chapter/section.\n"
+            "- Answer detailed content questions with exact page citations.\n"
+            "- Generate interactive multiple-choice quizzes (via the Quiz tab).\n"
+            "- Explain difficult concepts or give study tips.\n"
+        )
+        prompt = ChatPromptTemplate.from_messages([
+            ("system", system_instruction + ("\n" + formatted_history_text if formatted_history_text else "")),
+            ("human", "{input}")
+        ])
+        try:
+            res = (prompt | llm).invoke({"input": query})
+            answer_text = _extract_llm_text(res)
+        except Exception:
+            answer_text = (
+                f"You currently have **`{doc_title}`** open "
+                f"(Subject: **{subject}**, Pages: **{total_pages}**, Indexed Chunks: **{chunks_count}**). "
+                "You can ask me to summarize it, explain specific concepts from it, or generate a quiz!"
+            )
+
+        return {
+            "answerText": answer_text,
+            "sources": [],
+            "consentRequired": False,
+            "notFoundInDoc": False,
+            "retrieved_docs_count": 0
+        }
 
     def _contextualize_query(
         self,
@@ -794,7 +934,7 @@ class LangChainRAGStore:
 
         try:
             res = llm.invoke(prompt_text)
-            rephrased = res.content.strip() if hasattr(res, 'content') else str(res)
+            rephrased = _extract_llm_text(res).strip()
             if rephrased and len(rephrased) > 2:
                 rephrased = rephrased.strip('"\'')
                 print(f"[Follow-Up] Query '{query}' rephrased to standalone: '{rephrased}'")
@@ -866,7 +1006,7 @@ class LangChainRAGStore:
             chain = prompt | llm
             try:
                 res = chain.invoke({"input": query})
-                answer_text = res.content if hasattr(res, 'content') else str(res)
+                answer_text = _extract_llm_text(res)
             except Exception:
                 answer_text = f"Hello! 👋 I'm your AI Study Assistant{doc_ctx}. How can I help you with your studies today?"
 
@@ -877,6 +1017,16 @@ class LangChainRAGStore:
                 "notFoundInDoc": False,
                 "retrieved_docs_count": 0
             }
+
+        # 0.5 Common questions about the active document (metadata / capabilities / study help) -> answer directly without searching chunks
+        if is_doc_specific and self._is_common_doc_question(query):
+            return self._answer_common_doc_question(
+                query=query,
+                filename=filename_filter,
+                llm=llm,
+                formatted_history_text=formatted_history_text,
+                user_id=user_id
+            )
 
         # 1. Flow A: Separate Document Summary Request Flow
         req_type, req_details = self._identify_request_type(query, filename_filter)
@@ -939,7 +1089,7 @@ class LangChainRAGStore:
                     "context": context_text,
                     "input": resolved_search_query
                 })
-                answer_text = res_answer.content if hasattr(res_answer, 'content') else str(res_answer)
+                answer_text = _extract_llm_text(res_answer)
             except Exception as e:
                 answer_text = f"❌ **LangChain Execution Error**: {str(e)}"
 
@@ -1015,7 +1165,7 @@ class LangChainRAGStore:
             chain = prompt | llm
             try:
                 res = chain.invoke({"input": query})
-                answer_text = res.content if hasattr(res, 'content') else str(res)
+                answer_text = _extract_llm_text(res)
             except Exception as e:
                 answer_text = f"❌ **LLM Execution Error**: {str(e)}"
 
@@ -1088,7 +1238,7 @@ class LangChainRAGStore:
 
         try:
             res = llm.invoke(messages)
-            raw_response = res.content if hasattr(res, 'content') else str(res)
+            raw_response = _extract_llm_text(res)
 
             clean_json = raw_response.strip()
             if "```" in clean_json:
