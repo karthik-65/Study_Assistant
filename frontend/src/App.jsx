@@ -33,6 +33,35 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState(() => getStoredUser());
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState('login'); // 'login' | 'register'
+  const [isHistoryLoading, setIsHistoryLoading] = useState(false);
+
+  const readUserCache = (user, key, fallback) => {
+    if (!user?.id) return fallback;
+    try {
+      const raw = localStorage.getItem(`sa_cache_${user.id}_${key}`);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch {
+      return fallback;
+    }
+  };
+
+  const writeUserCache = (user, key, value) => {
+    if (!user?.id) return;
+    try {
+      localStorage.setItem(`sa_cache_${user.id}_${key}`, JSON.stringify(value));
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  // Hydrate cached lists immediately on initial render for instant UI paint
+  useEffect(() => {
+    if (currentUser?.id) {
+      setOpenChatSessions(prev => (prev.length ? prev : readUserCache(currentUser, 'sessions', [])));
+      setUploadedDocs(prev => (prev.length ? prev : readUserCache(currentUser, 'docs', [])));
+      setFileChats(prev => (Object.keys(prev).length ? prev : readUserCache(currentUser, 'chats', {})));
+    }
+  }, [currentUser?.id]);
 
   const handleOpenAuthModal = (mode = 'login') => {
     setAuthModalMode(mode);
@@ -78,25 +107,29 @@ export default function App() {
   }, []);
 
   // Load Open Chat sessions & documents list (only when logged in)
-  const loadOpenChatSessions = async () => {
-    if (!getStoredUser()) return;
+  const loadOpenChatSessions = async (userOverride = null) => {
+    const activeUser = userOverride || getStoredUser();
+    if (!activeUser) return;
     const sessions = await fetchOpenChatSessions();
     setOpenChatSessions(sessions);
+    writeUserCache(activeUser, 'sessions', sessions);
   };
 
-  const loadDocuments = async () => {
-    if (!getStoredUser()) return;
+  const loadDocuments = async (userOverride = null) => {
+    const activeUser = userOverride || getStoredUser();
+    if (!activeUser) return;
     const docs = await fetchDocuments();
     setUploadedDocs(docs);
+    writeUserCache(activeUser, 'docs', docs);
   };
 
   useEffect(() => {
     if (currentUser) {
-      loadOpenChatSessions();
-      loadDocuments();
+      Promise.all([loadOpenChatSessions(currentUser), loadDocuments(currentUser)]);
     } else {
       setOpenChatSessions([]);
       setUploadedDocs([]);
+      setFileChats({});
     }
   }, [currentUser]);
 
@@ -104,24 +137,44 @@ export default function App() {
 
   // Load chat history from Database when currentDocKey changes (only when logged in)
   useEffect(() => {
+    let cancelled = false;
     async function loadHistory() {
       if (!currentUser) return;
-      const history = await fetchChatHistory(currentDocKey);
-      setFileChats(prev => ({
-        ...prev,
-        [currentDocKey]: history
-      }));
+      const hasCached = Array.isArray(fileChats[currentDocKey]) && fileChats[currentDocKey].length > 0;
+      if (!hasCached) {
+        setIsHistoryLoading(true);
+      }
+      try {
+        const history = await fetchChatHistory(currentDocKey);
+        if (cancelled) return;
+        setFileChats(prev => {
+          const updated = { ...prev, [currentDocKey]: history };
+          writeUserCache(currentUser, 'chats', updated);
+          return updated;
+        });
+      } finally {
+        if (!cancelled) {
+          setIsHistoryLoading(false);
+        }
+      }
     }
     loadHistory();
+    return () => {
+      cancelled = true;
+    };
   }, [currentDocKey, currentUser]);
 
   const handleAddMessage = async (msg, docKey) => {
     const isFirstUserMsg = !fileChats[docKey] || fileChats[docKey].filter(m => m.sender === 'user').length === 0;
 
-    setFileChats(prev => ({
-      ...prev,
-      [docKey]: [...(prev[docKey] || []), msg]
-    }));
+    setFileChats(prev => {
+      const updated = {
+        ...prev,
+        [docKey]: [...(prev[docKey] || []), msg]
+      };
+      writeUserCache(currentUser, 'chats', updated);
+      return updated;
+    });
     await saveChatMessage(docKey, msg);
 
     // If it's an Open Chat message, ensure session title is updated according to the user's chat topic
@@ -155,6 +208,11 @@ export default function App() {
     setActiveView('chat');
   };
 
+  const handleClearActiveDoc = () => {
+    setActiveDoc(null);
+    setActiveView('chat');
+  };
+
   const handleCreateOpenChat = async () => {
     if (!activeDoc && activeOpenChatId) {
       const currentMsgs = fileChats[activeOpenChatId] || [];
@@ -164,6 +222,16 @@ export default function App() {
         setActiveView('chat');
         return;
       }
+    }
+
+    if (openChatSessions.length === 0) {
+      setActiveDoc(null);
+      const currentMsgs = activeOpenChatId ? (fileChats[activeOpenChatId] || []) : [];
+      if (!activeOpenChatId || currentMsgs.some(m => m.sender === 'user')) {
+        setActiveOpenChatId(`open_${Date.now()}`);
+      }
+      setActiveView('chat');
+      return;
     }
 
     const existingEmptySession = openChatSessions.find(s => {
@@ -200,11 +268,13 @@ export default function App() {
     // 1. Optimistically update session list immediately
     const remainingSessions = openChatSessions.filter(s => s.session_id !== sessionId);
     setOpenChatSessions(remainingSessions);
+    writeUserCache(currentUser, 'sessions', remainingSessions);
 
     // 2. Clear cached messages for this deleted chat from local state
     setFileChats(prev => {
       const updated = { ...prev };
       delete updated[sessionId];
+      writeUserCache(currentUser, 'chats', updated);
       return updated;
     });
 
@@ -228,8 +298,30 @@ export default function App() {
   };
 
   const handleFileUploadSuccess = (docObj) => {
-    setActiveDoc(docObj);
+    if (docObj) {
+      setUploadedDocs(prev => {
+        const docKey = docObj.title || docObj.doc_id;
+        const next = [docObj, ...prev.filter(d => (d.title || d.doc_id) !== docKey)];
+        writeUserCache(currentUser, 'docs', next);
+        return next;
+      });
+      setActiveDoc(docObj);
+    }
     loadDocuments();
+  };
+
+  const handleRemoveDocumentLocal = (docTitle) => {
+    setUploadedDocs(prev => {
+      const next = prev.filter(d => (d.title || d.doc_id) !== docTitle);
+      writeUserCache(currentUser, 'docs', next);
+      return next;
+    });
+    setFileChats(prev => {
+      const updated = { ...prev };
+      delete updated[docTitle];
+      writeUserCache(currentUser, 'chats', updated);
+      return updated;
+    });
   };
 
   const handleLogout = () => {
@@ -247,8 +339,6 @@ export default function App() {
     setActiveView('chat');
     setActiveDoc(null);
     setIsAuthModalOpen(false);
-    loadOpenChatSessions();
-    loadDocuments();
   };
 
   return (
@@ -304,8 +394,9 @@ export default function App() {
               activeDoc={activeDoc}
               currentDocKey={currentDocKey}
               messages={currentMessages}
+              isHistoryLoading={isHistoryLoading}
               onAddMessage={handleAddMessage}
-              onClearActiveDoc={handleCreateOpenChat}
+              onClearActiveDoc={handleClearActiveDoc}
               pendingQuickPrompt={pendingQuickPrompt}
               onClearQuickPrompt={() => setPendingQuickPrompt(null)}
               onFileUploadSuccess={handleFileUploadSuccess}
@@ -314,6 +405,7 @@ export default function App() {
 
           {/* Right Column: Upload Document, Search Documents & Document Chat */}
           <DocumentSidebar
+            documents={uploadedDocs}
             activeDoc={activeDoc}
             onSelectDoc={(doc) => {
               setActiveDoc(doc);
@@ -321,7 +413,8 @@ export default function App() {
             }}
             onQuickAction={handleQuickAction}
             onFileUploadSuccess={handleFileUploadSuccess}
-            onDocumentsUpdated={loadDocuments}
+            onDocumentsUpdated={() => loadDocuments()}
+            onDocumentDeleted={handleRemoveDocumentLocal}
           />
         </div>
       )}

@@ -11,15 +11,19 @@ import {
   User,
   Bot,
   FileText,
-  BookOpen
+  BookOpen,
+  Copy,
+  Check,
+  Loader2
 } from 'lucide-react';
-import katex from 'katex';
 import { askBackendRAG, uploadDocument, normalizeTextContent } from '../../services/api';
+import MarkdownRenderer from './MarkdownRenderer';
 
 export default function ChatView({
   activeDoc,
   currentDocKey = 'all',
   messages = [],
+  isHistoryLoading = false,
   onAddMessage,
   onClearActiveDoc,
   pendingQuickPrompt,
@@ -32,8 +36,9 @@ export default function ChatView({
   const [isUploading, setIsUploading] = useState(false);
   const [uploadStatus, setUploadStatus] = useState('');
   const [activeSnippetModal, setActiveSnippetModal] = useState(null);
-  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [speakingMsgId, setSpeakingMsgId] = useState(null);
   const [isListening, setIsListening] = useState(false);
+  const [copiedMsgId, setCopiedMsgId] = useState(null);
 
   const messagesEndRef = useRef(null);
   const scrollContainerRef = useRef(null);
@@ -171,65 +176,41 @@ export default function ChatView({
     }
   };
 
-  const handleSpeech = (text) => {
+  useEffect(() => {
+    return () => {
+      if ('speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+      setSpeakingMsgId(null);
+    };
+  }, [currentDocKey]);
+
+  const handleSpeech = (msgId, text) => {
     if (!('speechSynthesis' in window)) return;
-    if (isSpeaking) {
-      window.speechSynthesis.cancel();
-      setIsSpeaking(false);
+    window.speechSynthesis.cancel();
+
+    // Clicking Stop on the currently playing message stops playback
+    if (speakingMsgId === msgId) {
+      setSpeakingMsgId(null);
       return;
     }
 
     const cleanText = normalizeTextContent(text).replace(/[#*$`]/g, '');
     const utterance = new SpeechSynthesisUtterance(cleanText);
-    utterance.onend = () => setIsSpeaking(false);
-    utterance.onerror = () => setIsSpeaking(false);
-    setIsSpeaking(true);
+    utterance.onend = () => setSpeakingMsgId(prev => (prev === msgId ? null : prev));
+    utterance.onerror = () => setSpeakingMsgId(prev => (prev === msgId ? null : prev));
+    setSpeakingMsgId(msgId);
     window.speechSynthesis.speak(utterance);
   };
 
-  const renderFormattedMarkdown = (content) => {
-    const safeContent = normalizeTextContent(content);
-    if (!safeContent) return null;
-
-    const parts = safeContent.split(/(\$\$[\s\S]*?\$\$|\$[^$\n]+\$)/g);
-
-    return parts.map((part, idx) => {
-      if (part.startsWith('$$') && part.endsWith('$$')) {
-        const math = part.slice(2, -2);
-        try {
-          const html = katex.renderToString(math, { displayMode: true, throwOnError: false });
-          return <div key={idx} dangerouslySetInnerHTML={{ __html: html }} style={{ margin: '0.6rem 0' }} />;
-        } catch {
-          return <code key={idx}>{math}</code>;
-        }
-      } else if (part.startsWith('$') && part.endsWith('$')) {
-        const math = part.slice(1, -1);
-        try {
-          const html = katex.renderToString(math, { displayMode: false, throwOnError: false });
-          return <span key={idx} dangerouslySetInnerHTML={{ __html: html }} />;
-        } catch {
-          return <code key={idx}>{math}</code>;
-        }
-      }
-
-      const lines = part.split('\n');
-      return (
-        <span key={idx}>
-          {lines.map((line, lIdx) => {
-            if (line.startsWith('### ')) {
-              return <h3 key={lIdx} style={{ fontSize: '1.05rem', fontWeight: 700, margin: '0.75rem 0 0.4rem', color: 'var(--accent-primary)' }}>{line.replace('### ', '')}</h3>;
-            }
-            if (line.startsWith('#### ')) {
-              return <h4 key={lIdx} style={{ fontSize: '0.95rem', fontWeight: 700, margin: '0.6rem 0 0.3rem' }}>{line.replace('#### ', '')}</h4>;
-            }
-            if (line.startsWith('- ')) {
-              return <li key={lIdx} style={{ marginLeft: '1.2rem', marginBottom: '0.25rem' }}>{line.replace('- ', '')}</li>;
-            }
-            return <React.Fragment key={lIdx}>{line}{lIdx < lines.length - 1 ? <br /> : null}</React.Fragment>;
-          })}
-        </span>
-      );
-    });
+  const handleCopyMessage = async (msgId, text) => {
+    try {
+      await navigator.clipboard.writeText(normalizeTextContent(text));
+      setCopiedMsgId(msgId);
+      setTimeout(() => setCopiedMsgId(null), 1800);
+    } catch {
+      // Clipboard API unavailable
+    }
   };
 
   const handleFileUpload = async (event) => {
@@ -280,17 +261,24 @@ export default function ChatView({
       margin: '0 auto'
     }}>
       {isUploading && (
-        <div style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: '0.5rem',
-          fontSize: '0.82rem',
-          color: 'var(--accent-primary)',
-          marginBottom: '0.4rem',
-          justifyContent: 'center'
-        }}>
-          <Sparkles style={{ width: 14, height: 14 }} />
-          <span>{uploadStatus || 'Uploading document...'}</span>
+        <div
+          title={uploadStatus || 'Indexing document...'}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.5rem',
+            fontSize: '0.82rem',
+            color: 'var(--accent-primary)',
+            marginBottom: '0.4rem',
+            justifyContent: 'center',
+            maxWidth: '100%',
+            padding: '0 0.5rem'
+          }}
+        >
+          <Loader2 style={{ width: 14, height: 14, flexShrink: 0, animation: 'spin 0.9s linear infinite' }} />
+          <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {uploadStatus || 'Indexing document...'}
+          </span>
         </div>
       )}
 
@@ -316,30 +304,34 @@ export default function ChatView({
         />
         <button
           onClick={() => fileInputRef.current && fileInputRef.current.click()}
-          title="Upload Document (.pdf, .docx, .txt)"
+          title={isUploading ? (uploadStatus || 'Indexing document...') : 'Upload Document (.pdf, .docx, .txt)'}
           disabled={isUploading}
           style={{
             background: 'transparent',
             border: 'none',
             color: 'var(--accent-primary)',
-            cursor: isUploading ? 'not-allowed' : 'pointer',
+            cursor: isUploading ? 'wait' : 'pointer',
             padding: '4px',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
             borderRadius: '50%',
-            opacity: isUploading ? 0.5 : 1,
+            opacity: isUploading ? 0.75 : 1,
             transition: 'transform 0.15s ease'
           }}
           onMouseEnter={(e) => e.currentTarget.style.transform = 'scale(1.1)'}
           onMouseLeave={(e) => e.currentTarget.style.transform = 'scale(1)'}
         >
-          <Plus style={{ width: 18, height: 18 }} />
+          {isUploading ? (
+            <Loader2 style={{ width: 18, height: 18, animation: 'spin 0.9s linear infinite' }} />
+          ) : (
+            <Plus style={{ width: 18, height: 18 }} />
+          )}
         </button>
 
         <input
           type="text"
-          placeholder="Ask any question..."
+          placeholder={activeDoc ? "Ask any question related to document..." : "Ask any question..."}
           value={inputQuery}
           onChange={(e) => setInputQuery(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && handleSend()}
@@ -453,7 +445,8 @@ export default function ChatView({
         <div style={{
           background: 'rgba(99, 102, 241, 0.12)',
           borderBottom: '1px solid rgba(99, 102, 241, 0.25)',
-          padding: '0.6rem 1.5rem',
+          padding: '0.95rem 1.5rem',
+          minHeight: '56px',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -506,7 +499,28 @@ export default function ChatView({
           alignItems: messages.length === 0 ? 'center' : 'stretch'
         }}
       >
-        {messages.length === 0 && !isLoading ? (
+        {messages.length === 0 && isHistoryLoading ? (
+          <div style={{
+            flex: 1,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: '0.75rem',
+            color: 'var(--text-muted)',
+            fontSize: '0.9rem'
+          }}>
+            <div style={{
+              width: 28,
+              height: 28,
+              borderRadius: '50%',
+              border: '3px solid var(--border-color)',
+              borderTopColor: 'var(--accent-primary)',
+              animation: 'spin 0.8s linear infinite'
+            }} />
+            <span>Loading conversation...</span>
+          </div>
+        ) : messages.length === 0 && !isLoading ? (
           <div style={{
             textAlign: 'center',
             display: 'flex',
@@ -566,7 +580,8 @@ export default function ChatView({
                   borderRadius: 'var(--radius-md)',
                   fontSize: '0.92rem',
                   lineHeight: 1.6,
-                  maxWidth: '560px'
+                  maxWidth: msg.sender === 'user' ? '560px' : '720px',
+                  width: msg.sender === 'user' ? 'auto' : '100%'
                 }}>
                   {/* Not found in document badge matching Image 2 */}
                   {(msg.notFoundInDoc || msg.consentRequired) && (
@@ -628,7 +643,7 @@ export default function ChatView({
                       </div>
                     </div>
                   ) : (
-                    renderFormattedMarkdown(msg.text)
+                    <MarkdownRenderer content={msg.text} />
                   )}
 
                   {/* Consent Action Buttons matching Image 2 */}
@@ -678,16 +693,28 @@ export default function ChatView({
                     </div>
                   )}
 
-                  {/* Speech Button */}
+                  {/* Action Buttons (Copy & Speech) */}
                   {msg.sender === 'assistant' && (
-                    <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '0.5rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '0.35rem', marginTop: '0.5rem' }}>
                       <button
                         className="btn-icon"
-                        onClick={() => handleSpeech(msg.text)}
-                        title="Read answer aloud"
-                        style={{ padding: '0.2rem 0.4rem' }}
+                        onClick={() => handleCopyMessage(msg.id, msg.text)}
+                        title="Copy answer"
+                        style={{ padding: '0.2rem 0.45rem', display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.75rem' }}
                       >
-                        {isSpeaking ? <VolumeX style={{ width: 15, height: 15, color: 'var(--danger)' }} /> : <Volume2 style={{ width: 15, height: 15 }} />}
+                        {copiedMsgId === msg.id ? <Check style={{ width: 14, height: 14, color: 'var(--success)' }} /> : <Copy style={{ width: 14, height: 14 }} />}
+                      </button>
+                      <button
+                        className="btn-icon"
+                        onClick={() => handleSpeech(msg.id, msg.text)}
+                        title={speakingMsgId === msg.id ? 'Stop reading' : 'Read answer aloud'}
+                        style={{ padding: '0.2rem 0.45rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                      >
+                        {speakingMsgId === msg.id ? (
+                          <VolumeX style={{ width: 15, height: 15, color: 'var(--danger)' }} />
+                        ) : (
+                          <Volume2 style={{ width: 15, height: 15 }} />
+                        )}
                       </button>
                     </div>
                   )}

@@ -84,7 +84,7 @@ export default function LeftSidebar({
             }}>
               <MessageSquare style={{ width: 22, height: 22, opacity: 0.4, marginBottom: '0.15rem' }} />
               <span style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>No chats yet</span>
-              <span style={{ fontSize: '0.75rem', opacity: 0.8 }}>Start a new chat to begin</span>
+              <span style={{ fontSize: '0.75rem', opacity: 0.8 }}>Start typing in the chat to begin</span>
             </div>
           ) : (
             <div style={{

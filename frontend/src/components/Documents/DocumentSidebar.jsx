@@ -1,15 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { FileText, Sparkles, Trash2, Search, UploadCloud, X, Eye, FileCode } from 'lucide-react';
-import { fetchDocuments, fetchChunks, deleteDocument, uploadDocument } from '../../services/api';
+import { FileText, Sparkles, Trash2, Search, UploadCloud, X, Eye, FileCode, Loader2 } from 'lucide-react';
+import { fetchChunks, deleteDocument, uploadDocument } from '../../services/api';
 
 export default function DocumentSidebar({
+  documents = [],
   activeDoc,
   onSelectDoc,
   onQuickAction,
   onFileUploadSuccess,
-  onDocumentsUpdated
+  onDocumentsUpdated,
+  onDocumentDeleted
 }) {
-  const [documents, setDocuments] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [inspectingDoc, setInspectingDoc] = useState(null);
   const [confirmingDeleteDoc, setConfirmingDeleteDoc] = useState(null);
@@ -19,18 +20,6 @@ export default function DocumentSidebar({
   const [uploadStatus, setUploadStatus] = useState('');
 
   const docFileInputRef = useRef(null);
-
-  const loadDocuments = async () => {
-    const docs = await fetchDocuments();
-    setDocuments(docs);
-    if (onDocumentsUpdated) onDocumentsUpdated(docs.length);
-  };
-
-  useEffect(() => {
-    loadDocuments();
-    const interval = setInterval(loadDocuments, 4000);
-    return () => clearInterval(interval);
-  }, []);
 
   useEffect(() => {
     if (activeDoc) {
@@ -79,7 +68,7 @@ export default function DocumentSidebar({
           };
           if (onFileUploadSuccess) onFileUploadSuccess(docObj);
           handleSelectDoc(docObj);
-          await loadDocuments();
+          if (onDocumentsUpdated) await onDocumentsUpdated();
         }
       } catch (err) {
         console.error("Upload error:", err);
@@ -133,6 +122,7 @@ export default function DocumentSidebar({
         <button
           onClick={() => docFileInputRef.current?.click()}
           disabled={isUploading}
+          title={isUploading ? (uploadStatus || 'Indexing...') : undefined}
           className="btn-primary"
           style={{
             width: '100%',
@@ -145,11 +135,20 @@ export default function DocumentSidebar({
             flexShrink: 0,
             display: 'flex',
             alignItems: 'center',
-            gap: '0.45rem'
+            gap: '0.45rem',
+            overflow: 'hidden',
+            opacity: isUploading ? 0.88 : 1,
+            cursor: isUploading ? 'wait' : 'pointer'
           }}
         >
-          <UploadCloud style={{ width: 18, height: 18 }} />
-          <span>{isUploading ? (uploadStatus || 'Indexing...') : 'Upload Document'}</span>
+          {isUploading ? (
+            <Loader2 style={{ width: 18, height: 18, flexShrink: 0, animation: 'spin 0.9s linear infinite' }} />
+          ) : (
+            <UploadCloud style={{ width: 18, height: 18, flexShrink: 0 }} />
+          )}
+          <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {isUploading ? (uploadStatus || 'Indexing...') : 'Upload Document'}
+          </span>
         </button>
 
         {/* 2. Search Documents Input Box */}
@@ -428,12 +427,13 @@ export default function DocumentSidebar({
                 className="btn-primary"
                 onClick={async () => {
                   const targetTitle = confirmingDeleteDoc.title || confirmingDeleteDoc.doc_id;
-                  await deleteDocument(targetTitle);
+                  if (onDocumentDeleted) onDocumentDeleted(targetTitle);
                   if (activeDoc && (activeDoc.title === targetTitle || activeDoc.doc_id === targetTitle)) {
                     onSelectDoc(null);
                   }
                   setConfirmingDeleteDoc(null);
-                  loadDocuments();
+                  await deleteDocument(targetTitle);
+                  if (onDocumentsUpdated) await onDocumentsUpdated();
                 }}
                 style={{
                   background: 'linear-gradient(135deg, #dc2626 0%, #b91c1c 100%)',

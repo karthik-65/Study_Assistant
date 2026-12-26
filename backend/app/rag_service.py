@@ -4,6 +4,7 @@ import json
 import math
 import time
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Any, Optional, Tuple
 from pydantic import BaseModel, Field
 
@@ -63,18 +64,34 @@ def _extract_llm_text(res: Any) -> str:
     return str(content) if content is not None else ""
 
 
-_LLM_CACHE: Dict[Tuple[str, str, float], ChatGoogleGenerativeAI] = {}
+_LLM_CACHE: Dict[Tuple[str, str, float, Optional[int]], ChatGoogleGenerativeAI] = {}
 
 
-def _get_llm(api_key: str, model_name: str, temperature: float = 0.2) -> ChatGoogleGenerativeAI:
-    """Reuse ChatGoogleGenerativeAI client instances across requests."""
-    key = (api_key, model_name, float(temperature))
+def _get_llm(
+    api_key: str,
+    model_name: str,
+    temperature: float = 0.2,
+    thinking_budget: Optional[int] = None,
+) -> ChatGoogleGenerativeAI:
+    """Reuse ChatGoogleGenerativeAI client instances across requests with optional thinking_budget."""
+    key = (api_key, model_name, float(temperature), thinking_budget)
     if key not in _LLM_CACHE:
-        _LLM_CACHE[key] = ChatGoogleGenerativeAI(
-            model=model_name,
-            google_api_key=api_key,
-            temperature=temperature,
-        )
+        kwargs: Dict[str, Any] = {
+            "model": model_name,
+            "google_api_key": api_key,
+            "temperature": temperature,
+        }
+        if (
+            thinking_budget is not None
+            and hasattr(ChatGoogleGenerativeAI, "model_fields")
+            and "thinking_budget" in ChatGoogleGenerativeAI.model_fields
+        ):
+            kwargs["thinking_budget"] = thinking_budget
+        try:
+            _LLM_CACHE[key] = ChatGoogleGenerativeAI(**kwargs)
+        except TypeError:
+            kwargs.pop("thinking_budget", None)
+            _LLM_CACHE[key] = ChatGoogleGenerativeAI(**kwargs)
     return _LLM_CACHE[key]
 
 
@@ -97,10 +114,11 @@ class EmbeddingManager:
         self.api_key = api_key
         self.client = None
         self.last_query_used_neural = False
+        self.embedding_model = os.getenv("GEMINI_EMBEDDING_MODEL", "models/gemini-embedding-001").strip()
         if api_key and api_key not in ["your_gemini_api_key_here", "your_openai_api_key_here"] and GoogleGenerativeAIEmbeddings:
             try:
                 self.client = GoogleGenerativeAIEmbeddings(
-                    model="models/text-embedding-004",
+                    model=self.embedding_model,
                     google_api_key=api_key
                 )
             except Exception as e:
@@ -138,6 +156,26 @@ class EmbeddingManager:
             except Exception as e:
                 print(f"[EMBEDDINGS API NOTICE] Online query embedding failed ({e}); falling back to keyword/deterministic search.")
         return self._generate_dense_vector(text)
+
+    def embed_queries(self, texts: List[str]) -> Tuple[List[List[float]], bool]:
+        """Embed one or more query variants in a single API round-trip when possible."""
+        clean_texts = [t for t in texts if t]
+        if not clean_texts:
+            self.last_query_used_neural = False
+            return [[0.0] * 768], False
+        if len(clean_texts) == 1:
+            vec = self.embed_query(clean_texts[0])
+            return [vec], self.last_query_used_neural
+        if self.client:
+            try:
+                vecs = self.client.embed_documents(clean_texts)
+                if len(vecs) == len(clean_texts):
+                    self.last_query_used_neural = True
+                    return vecs, True
+            except Exception as e:
+                print(f"[EMBEDDINGS API NOTICE] Batched query embedding failed ({e}); falling back to keyword/deterministic search.")
+        self.last_query_used_neural = False
+        return [self._generate_dense_vector(t) for t in clean_texts], False
 
     def _generate_dense_vector(self, text: str, dim: int = 768) -> List[float]:
         """High-entropy deterministic semantic hash projection (768-dim) normalized to a unit sphere."""
@@ -216,6 +254,20 @@ class ChromaVectorDB:
     def is_available(self) -> bool:
         return self.collection is not None
 
+    def reset_collection(self):
+        """Recreate ChromaDB collection when stored vector dimensionality changes (e.g. 768 -> 3072)."""
+        if not self.client:
+            return
+        try:
+            self.client.delete_collection(name="study_assistant_embeddings")
+        except Exception:
+            pass
+        self.collection = self.client.get_or_create_collection(
+            name="study_assistant_embeddings",
+            metadata={"hnsw:space": "cosine"}
+        )
+        print("[CHROMADB] Reset collection for updated embedding dimension.")
+
     def add_chunks(
         self,
         filename: str,
@@ -258,12 +310,24 @@ class ChromaVectorDB:
             except Exception:
                 pass
 
-            self.collection.add(
-                ids=ids,
-                embeddings=valid_embeddings,
-                documents=documents,
-                metadatas=metadatas
-            )
+            try:
+                self.collection.add(
+                    ids=ids,
+                    embeddings=valid_embeddings,
+                    documents=documents,
+                    metadatas=metadatas
+                )
+            except Exception as add_err:
+                if "dimension" in str(add_err).lower():
+                    self.reset_collection()
+                    self.collection.add(
+                        ids=ids,
+                        embeddings=valid_embeddings,
+                        documents=documents,
+                        metadatas=metadatas
+                    )
+                else:
+                    raise
             print(f"[CHROMADB] Indexed {len(ids)} chunks (user: {user_id_str}, doc: {filename}). Total vectors: {self.collection.count()}")
 
     def query(
@@ -297,7 +361,11 @@ class ChromaVectorDB:
                 include=["documents", "metadatas", "distances"]
             )
         except Exception as e:
-            print(f"[CHROMADB QUERY ERROR] {e}")
+            if "dimension" in str(e).lower():
+                print(f"[CHROMADB DIMENSION MISMATCH] {e}. Resetting collection for re-indexing.")
+                self.reset_collection()
+            else:
+                print(f"[CHROMADB QUERY ERROR] {e}")
             return []
 
         scored_docs = []
@@ -378,21 +446,31 @@ class LangChainRAGStore:
         except Exception as e:
             print("[VECTOR STORE] Error initializing vector store metadata:", e)
 
-    def rebuild_index_from_db(self, filename: Optional[str] = None, user_id: Optional[Any] = None) -> int:
+    def _reembed_document_chunks(self, filename: str, user_id: Optional[Any] = None) -> List[Dict[str, Any]]:
+        """Re-compute and persist embeddings for an existing document using the active embedding model."""
+        raw_chunks = get_document_chunks_from_db(filename, user_id=user_id)
+        if not raw_chunks:
+            return []
+        texts = [c["text"] for c in raw_chunks]
+        computed = self.embedding_manager.embed_documents(texts)
+        for rc, emb in zip(raw_chunks, computed):
+            rc["embedding"] = emb
+        save_document_chunks_db(filename, raw_chunks, user_id=user_id)
+        return get_all_chunks_with_embeddings_db(filename=filename, user_id=user_id)
+
+    def rebuild_index_from_db(
+        self,
+        filename: Optional[str] = None,
+        user_id: Optional[Any] = None,
+        expected_dim: Optional[int] = None,
+    ) -> int:
         """
         Rebuilds ChromaDB vector index directly from MongoDB source of truth.
-        Solves Render free-tier spin-down filesystem resets.
+        Automatically re-embeds legacy chunks if vector dimensionality changed.
         """
         chunks = get_all_chunks_with_embeddings_db(filename=filename, user_id=user_id)
         if not chunks and filename:
-            raw_chunks = get_document_chunks_from_db(filename, user_id=user_id)
-            if raw_chunks:
-                texts = [c["text"] for c in raw_chunks]
-                embeddings = self.embedding_manager.embed_documents(texts)
-                for c, emb in zip(raw_chunks, embeddings):
-                    c["embedding"] = emb
-                save_document_chunks_db(filename, raw_chunks, user_id=user_id)
-                chunks = get_all_chunks_with_embeddings_db(filename=filename, user_id=user_id)
+            chunks = self._reembed_document_chunks(filename, user_id=user_id)
 
         if not chunks:
             return 0
@@ -404,6 +482,11 @@ class LangChainRAGStore:
 
         total_indexed = 0
         for (u_id, fn), ch_list in grouped.items():
+            if expected_dim and any(len(c.get("embedding") or []) != expected_dim for c in ch_list):
+                print(f"[EMBEDDING UPGRADE] Re-embedding legacy chunks for '{fn}' to {expected_dim}-dim...")
+                refreshed = self._reembed_document_chunks(fn, user_id=u_id)
+                if refreshed:
+                    ch_list = refreshed
             embeddings = [c["embedding"] for c in ch_list]
             self.chroma_db.add_chunks(fn, ch_list, embeddings, user_id=u_id)
             total_indexed += len(ch_list)
@@ -525,15 +608,13 @@ class LangChainRAGStore:
         if not meaningful_tokens:
             meaningful_tokens = list(all_tokens)
 
-        # Generate embeddings for primary query and focused semantic keywords
-        query_vectors = [self.embedding_manager.embed_query(query)]
-        used_neural = self.embedding_manager.last_query_used_neural
+        # Generate embeddings for primary query and focused semantic keywords in a single batched call
+        queries_to_embed = [query]
         if clean_semantic_query and clean_semantic_query.lower().strip() != clean_query:
-            query_vectors.append(self.embedding_manager.embed_query(clean_semantic_query))
-            used_neural = used_neural or self.embedding_manager.last_query_used_neural
+            queries_to_embed.append(clean_semantic_query)
+        query_vectors, used_neural = self.embedding_manager.embed_queries(queries_to_embed)
 
-        # If neural query embeddings failed, use MongoDB keyword fallback rather than mixing incompatible vector spaces
-        if not used_neural:
+        def _keyword_fallback() -> List[Tuple[float, Document]]:
             kw_records = keyword_search_chunks_db(
                 keywords=meaningful_tokens,
                 filename=filename_filter,
@@ -548,7 +629,7 @@ class LangChainRAGStore:
                 lexical_ratio = (token_matches / len(meaningful_tokens)) if meaningful_tokens else 0.0
                 phrase_boost = 0.25 if (clean_query in chunk_lower or (clean_semantic_query and clean_semantic_query.lower() in chunk_lower)) else 0.0
                 score = min(1.0, (lexical_ratio * 0.85) + phrase_boost)
-                if score >= min_threshold or phrase_boost > 0:
+                if (token_matches >= 1 and lexical_ratio >= 0.20) or score >= min_threshold or phrase_boost > 0:
                     doc = Document(
                         page_content=chunk_text,
                         metadata={
@@ -564,6 +645,10 @@ class LangChainRAGStore:
             kw_scored.sort(key=lambda x: x[0], reverse=True)
             return kw_scored[:top_k]
 
+        # If neural query embeddings failed, use MongoDB keyword fallback rather than mixing incompatible vector spaces
+        if not used_neural:
+            return _keyword_fallback()
+
         def _score_candidate(vec_sim: float, doc: Document) -> Optional[Tuple[float, Document]]:
             chunk_lower = doc.page_content.lower()
             token_matches = sum(1 for tok in meaningful_tokens if tok in chunk_lower)
@@ -572,11 +657,14 @@ class LangChainRAGStore:
                 clean_query in chunk_lower
                 or (clean_semantic_query and clean_semantic_query.lower() in chunk_lower)
             ) else 0.0
-            combined_score = min(1.0, (vec_sim * 0.70) + (lexical_ratio * 0.20) + (phrase_boost * 0.10))
-            if combined_score >= min_threshold or phrase_boost > 0:
-                return (combined_score, doc)
+            combined_score = min(1.0, (vec_sim * 0.75) + (lexical_ratio * 0.15) + (phrase_boost * 0.10))
+            # Never penalize strong semantic similarity when paraphrased with zero exact keyword overlap
+            final_score = max(vec_sim, combined_score)
+            if final_score >= min_threshold or phrase_boost > 0:
+                return (final_score, doc)
             return None
 
+        target_dim = len(query_vectors[0])
         chroma_candidates: Dict[str, Tuple[float, Document]] = {}
 
         if self.chroma_db.is_available:
@@ -595,13 +683,17 @@ class LangChainRAGStore:
             except Exception as e:
                 print(f"[CHROMADB SEARCH ERROR] {e}. Falling back to MongoDB.")
 
-        # Lazy self-healing if ChromaDB is empty after container restart/spin-down
+        # Lazy self-healing if ChromaDB is empty after container restart/spin-down or dimension reset
         if not chroma_candidates and filename_filter and filename_filter != "all":
             db_chunks = get_all_chunks_with_embeddings_db(filename=filename_filter, user_id=user_id)
             if db_chunks:
                 print(f"[SELF-HEALING] Rebuilding missing ChromaDB index for '{filename_filter}' from MongoDB...")
                 try:
-                    self.rebuild_index_from_db(filename=filename_filter, user_id=user_id)
+                    self.rebuild_index_from_db(
+                        filename=filename_filter,
+                        user_id=user_id,
+                        expected_dim=target_dim,
+                    )
                     for q_vec in query_vectors:
                         res_list = self.chroma_db.query(
                             query_vector=q_vec,
@@ -622,21 +714,25 @@ class LangChainRAGStore:
                 item_scored = _score_candidate(vec_sim, doc)
                 if item_scored:
                     scored.append(item_scored)
-            scored.sort(key=lambda x: x[0], reverse=True)
-            return scored[:top_k]
+            if scored:
+                scored.sort(key=lambda x: x[0], reverse=True)
+                return scored[:top_k]
+            kw_hits = _keyword_fallback()
+            if kw_hits:
+                return kw_hits
 
         # FALLBACK: Search vector embeddings stored in MongoDB (Durable Source of Truth)
         print("[VECTOR FALLBACK] Querying vector embeddings directly from MongoDB source of truth...")
         chunk_records = get_all_chunks_with_embeddings_db(filename=filename_filter, user_id=user_id)
         if not chunk_records and filename_filter and filename_filter != "all":
-            raw_chunks = get_document_chunks_from_db(filename_filter, user_id=user_id)
-            if raw_chunks:
-                texts = [c["text"] for c in raw_chunks]
-                computed_embeddings = self.embedding_manager.embed_documents(texts)
-                for rc, emb in zip(raw_chunks, computed_embeddings):
-                    rc["embedding"] = emb
-                save_document_chunks_db(filename_filter, raw_chunks, user_id=user_id)
-                chunk_records = get_all_chunks_with_embeddings_db(filename=filename_filter, user_id=user_id)
+            chunk_records = self._reembed_document_chunks(filename_filter, user_id=user_id)
+        elif chunk_records and any(len(c.get("embedding") or []) != target_dim for c in chunk_records):
+            # Auto-upgrade any legacy 768-dim chunks to match the active neural embedding dimension
+            mismatched_files = list({(c.get("user_id"), c["filename"]) for c in chunk_records if len(c.get("embedding") or []) != target_dim})
+            for u_id, fn in mismatched_files:
+                print(f"[EMBEDDING UPGRADE] Re-embedding '{fn}' chunks in MongoDB to {target_dim}-dim...")
+                self._reembed_document_chunks(fn, user_id=u_id)
+            chunk_records = get_all_chunks_with_embeddings_db(filename=filename_filter, user_id=user_id)
 
         if not chunk_records:
             return []
@@ -669,8 +765,10 @@ class LangChainRAGStore:
             if item_scored:
                 fallback_scored.append(item_scored)
 
-        fallback_scored.sort(key=lambda x: x[0], reverse=True)
-        return fallback_scored[:top_k]
+        if fallback_scored:
+            fallback_scored.sort(key=lambda x: x[0], reverse=True)
+            return fallback_scored[:top_k]
+        return _keyword_fallback()
 
     def _build_merged_context(self, scored_docs: List[Tuple[float, Document]]) -> Tuple[str, List[str]]:
         """Sort retrieved chunks by (filename, page, chunk_index) and merge adjacent same-page snippets."""
@@ -731,7 +829,8 @@ class LangChainRAGStore:
         meta_info: Dict[str, Any],
         llm: ChatGoogleGenerativeAI,
         chapter_info: Optional[str] = None,
-        user_id: Optional[int] = None
+        user_id: Optional[int] = None,
+        section_llm: Optional[ChatGoogleGenerativeAI] = None,
     ) -> Dict[str, Any]:
         """
         SEPARATE SUMMARY WORKFLOW:
@@ -779,25 +878,32 @@ class LangChainRAGStore:
             except Exception as e:
                 summary_text = f"❌ Error generating summary: {str(e)}"
         else:
-            # Multi-section synthesis for longer documents
+            # Multi-section synthesis in parallel for longer documents
             batch_size = 6
-            section_summaries = []
-            for i in range(0, len(chunks), batch_size):
-                batch = chunks[i:i + batch_size]
+            batches = [chunks[i:i + batch_size] for i in range(0, len(chunks), batch_size)]
+            worker_llm = section_llm or llm
+
+            def _summarize_batch(item: Tuple[int, List[Dict[str, Any]]]) -> Tuple[int, Optional[str]]:
+                b_idx, batch = item
                 batch_text = "\n\n".join([f"[Page {c.get('page', 1)}]: {c['text']}" for c in batch])
                 page_start = batch[0].get("page", 1)
                 page_end = batch[-1].get("page", page_start)
-
                 sec_messages = [
                     SystemMessage(content="Summarize this section of the study document concisely highlighting main concepts."),
                     HumanMessage(content=f"Section Pages {page_start} - {page_end}:\n\n{batch_text}")
                 ]
                 try:
-                    res_sec = llm.invoke(sec_messages)
+                    res_sec = worker_llm.invoke(sec_messages)
                     sec_text = _extract_llm_text(res_sec)
-                    section_summaries.append(f"### Section: Pages {page_start}–{page_end}\n{sec_text}")
+                    return b_idx, f"### Section: Pages {page_start}–{page_end}\n{sec_text}"
                 except Exception:
-                    continue
+                    return b_idx, None
+
+            max_workers = min(4, len(batches))
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                results = list(executor.map(_summarize_batch, list(enumerate(batches))))
+            results.sort(key=lambda r: r[0])
+            section_summaries = [text for _, text in results if text]
 
             combined_sections = "\n\n".join(section_summaries)
             final_messages = [
@@ -1108,7 +1214,8 @@ class LangChainRAGStore:
                 "notFoundInDoc": False
             }
 
-        llm = _get_llm(api_key, model_name, temperature=0.2)
+        fast_llm = _get_llm(api_key, model_name, temperature=0.2, thinking_budget=0)
+        llm = _get_llm(api_key, model_name, temperature=0.2, thinking_budget=512)
         is_doc_specific = bool(filename_filter and filename_filter != "all")
         history_msgs = self._build_history_messages(chat_history)
 
@@ -1121,7 +1228,7 @@ class LangChainRAGStore:
             )
             messages = [SystemMessage(content=system_instruction), *history_msgs, HumanMessage(content=query)]
             try:
-                res = llm.invoke(messages)
+                res = fast_llm.invoke(messages)
                 answer_text = _extract_llm_text(res)
             except Exception:
                 answer_text = f"Hello! 👋 I'm your AI Study Assistant{doc_ctx}. How can I help you with your studies today?"
@@ -1139,7 +1246,7 @@ class LangChainRAGStore:
             return self._answer_common_doc_question(
                 query=query,
                 filename=filename_filter,
-                llm=llm,
+                llm=fast_llm,
                 history_msgs=history_msgs,
                 user_id=user_id
             )
@@ -1152,24 +1259,26 @@ class LangChainRAGStore:
                 meta_info=self.documents_meta.get(filename_filter, {}),
                 llm=llm,
                 chapter_info=req_details.get("chapter"),
-                user_id=user_id
+                user_id=user_id,
+                section_llm=fast_llm,
             )
 
         # 2. Contextualize query and resolve shortcuts ('here', 'in here', 'this doc')
         resolved_search_query, clean_semantic_query = self._contextualize_query(
             query=query,
             history_msgs=history_msgs,
-            llm=llm,
+            llm=fast_llm,
             filename_filter=filename_filter if is_doc_specific else None
         )
 
-        # 3. Flow B: Mode-aware RAG retrieval (Doc Chat: 0.33, Global Chat: 0.52)
-        retrieval_threshold = 0.33 if is_doc_specific else 0.52
+        # 3. Flow B: Mode-aware RAG retrieval (Doc Chat: 0.25 / top 6, Global Chat: 0.50 / top 5)
+        retrieval_threshold = 0.25 if is_doc_specific else 0.50
+        retrieval_top_k = 6 if is_doc_specific else 5
         scored_docs = []
         if not (is_doc_specific and allow_general):
             scored_docs = self.search_relevant_documents_with_scores(
                 query=resolved_search_query,
-                top_k=4,
+                top_k=retrieval_top_k,
                 subject_filter=subject_filter,
                 filename_filter=filename_filter if is_doc_specific else None,
                 min_threshold=retrieval_threshold,
@@ -1177,7 +1286,7 @@ class LangChainRAGStore:
                 clean_semantic_query=clean_semantic_query
             )
 
-        has_evidence = len(scored_docs) > 0 and scored_docs[0][0] >= retrieval_threshold
+        has_evidence = len(scored_docs) > 0
 
         if has_evidence:
             context_text, matched_files = self._build_merged_context(scored_docs)
@@ -1199,8 +1308,13 @@ class LangChainRAGStore:
             system_instruction = (
                 f"You are an AI Study Assistant helping a student with {target_label}.\n\n"
                 "INSTRUCTIONS:\n"
-                "- Answer accurately, clearly, and concisely using the retrieved study material context and the ongoing conversation.\n"
+                "- Answer accurately, clearly, and thoroughly using the retrieved study material context and the ongoing conversation.\n"
                 "- Maintain full continuity with previous questions and answers when answering consecutive follow-up questions.\n"
+                "- Format your response cleanly like ChatGPT using structured Markdown:\n"
+                "  • Use clear headings (`##` / `###`) for multi-part explanations.\n"
+                "  • Use bullet or numbered lists with **bold** key terms for readability.\n"
+                "  • Use fenced code blocks with language names (e.g. ```python) for code, and Markdown tables for comparisons.\n"
+                "  • Use LaTeX math formatting ($...$ or $$...$$) for formulas.\n"
                 f"{shortcut_rule}\n\n"
                 "=== RETRIEVED STUDY MATERIAL CONTEXT ===\n"
                 f"{context_text}"
@@ -1278,9 +1392,10 @@ class LangChainRAGStore:
                 }
 
             system_instruction = (
-                "You are an AI Study Assistant. Answer the student's question accurately, clearly, and comprehensively using the ongoing conversation history and your general knowledge. "
-                "Maintain full continuity with previous questions and answers so consecutive follow-ups stay directly connected to the topic above. "
-                "Use LaTeX math formatting ($...$ or $$...$$) where relevant."
+                "You are an AI Study Assistant. Answer the student's question accurately, clearly, and comprehensively using the ongoing conversation history and your general knowledge.\n"
+                "- Maintain full continuity with previous questions and answers so consecutive follow-ups stay directly connected to the topic above.\n"
+                "- Format your response cleanly like ChatGPT using structured Markdown:\n"
+                "  • Use `##` / `###` headings for sections, bullet or numbered lists with **bold** key terms, fenced code blocks (e.g. ```python) for code, tables for comparisons, and LaTeX math ($...$ or $$...$$) for equations."
             )
             messages = [
                 SystemMessage(content=system_instruction),
@@ -1347,7 +1462,7 @@ class LangChainRAGStore:
             f"- Make sure every question has 4 distinct options, and correct_answer EXACTLY matches one of the 4 strings in options."
         )
 
-        llm = _get_llm(api_key, model_name, temperature=0.3)
+        llm = _get_llm(api_key, model_name, temperature=0.3, thinking_budget=512)
         messages = [
             SystemMessage(content=system_prompt),
             HumanMessage(content=f"STUDY DOCUMENT CONTENT:\n\n{combined_text}")

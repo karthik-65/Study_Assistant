@@ -49,17 +49,12 @@ export default function Navbar({
     }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
         <div
-          onClick={() => {
-            if (setActiveView) setActiveView('chat');
-          }}
           style={{
             display: 'flex',
             alignItems: 'center',
             gap: '0.65rem',
-            cursor: 'pointer',
             userSelect: 'none'
           }}
-          title="Return to Home"
         >
           {/* Classy StudyAssist Brand Icon */}
           <div style={{

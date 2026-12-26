@@ -652,72 +652,90 @@ export default function QuizView({ documents = [], onReturnToChat }) {
           background: 'var(--bg-secondary)',
           borderBottom: '1px solid var(--border-color)',
           padding: '0.85rem 2rem',
-          display: 'flex',
+          display: 'grid',
+          gridTemplateColumns: 'minmax(0, 1fr) auto minmax(0, 1fr)',
           alignItems: 'center',
-          justifyContent: 'space-between',
+          gap: '1rem',
           flexShrink: 0
         }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-            <span className="badge badge-success" style={{ fontSize: '0.78rem' }}>
-              {quizData.filename}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', minWidth: 0 }}>
+            <span
+              className="badge badge-success"
+              title={quizData.filename}
+              style={{
+                fontSize: '0.78rem',
+                maxWidth: '220px',
+                minWidth: 0,
+                flexShrink: 1
+              }}
+            >
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {quizData.filename}
+              </span>
             </span>
-            <span style={{ fontSize: '0.9rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+            <span style={{ fontSize: '0.9rem', fontWeight: 700, color: 'var(--text-primary)', whiteSpace: 'nowrap', flexShrink: 0 }}>
               Question {currentQuestionIndex + 1} of {totalQ}
             </span>
           </div>
 
           {/* Countdown Timer Display */}
-          {timerOption > 0 && (
-            <div style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '0.45rem',
-              padding: '0.4rem 0.85rem',
-              borderRadius: '20px',
-              background: timeRemaining < 60 ? 'rgba(239, 68, 68, 0.2)' : 'rgba(99, 102, 241, 0.12)',
-              border: '1.5px solid ' + (timeRemaining < 60 ? 'var(--danger)' : 'var(--accent-primary)'),
-              color: timeRemaining < 60 ? 'var(--danger)' : 'var(--text-primary)',
-              fontWeight: 800,
-              fontSize: '0.92rem',
-              boxShadow: timeRemaining < 60 ? '0 0 12px rgba(239, 68, 68, 0.4)' : 'none'
-            }}>
-              <Clock style={{ width: 16, height: 16, color: timeRemaining < 60 ? 'var(--danger)' : 'var(--accent-primary)' }} />
-              <span>{formatTimer(timeRemaining)}</span>
-            </div>
-          )}
+          <div style={{ justifySelf: 'center', display: 'flex', justifyContent: 'center' }}>
+            {timerOption > 0 && (
+              <div style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.45rem',
+                padding: '0.4rem 0.85rem',
+                borderRadius: '20px',
+                background: timeRemaining < 60 ? 'rgba(239, 68, 68, 0.2)' : 'rgba(99, 102, 241, 0.12)',
+                border: '1.5px solid ' + (timeRemaining < 60 ? 'var(--danger)' : 'var(--accent-primary)'),
+                color: timeRemaining < 60 ? 'var(--danger)' : 'var(--text-primary)',
+                fontWeight: 800,
+                fontSize: '0.92rem',
+                whiteSpace: 'nowrap',
+                boxShadow: timeRemaining < 60 ? '0 0 12px rgba(239, 68, 68, 0.4)' : 'none'
+              }}>
+                <Clock style={{ width: 16, height: 16, color: timeRemaining < 60 ? 'var(--danger)' : 'var(--accent-primary)' }} />
+                <span>{formatTimer(timeRemaining)}</span>
+              </div>
+            )}
+          </div>
 
-          <button
-            onClick={() => setShowExitModal(true)}
-            style={{
-              padding: '0.45rem 1rem',
-              fontSize: '0.82rem',
-              fontWeight: 700,
-              color: '#ef4444',
-              background: 'rgba(239, 68, 68, 0.08)',
-              border: '1.5px solid rgba(239, 68, 68, 0.35)',
-              borderRadius: '20px',
-              cursor: 'pointer',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-              transition: 'all 0.2s ease'
-            }}
-            onMouseEnter={(e) => {
-              e.currentTarget.style.background = '#ef4444';
-              e.currentTarget.style.color = '#ffffff';
-              e.currentTarget.style.borderColor = '#ef4444';
-              e.currentTarget.style.boxShadow = '0 4px 14px rgba(239, 68, 68, 0.4)';
-            }}
-            onMouseLeave={(e) => {
-              e.currentTarget.style.background = 'rgba(239, 68, 68, 0.08)';
-              e.currentTarget.style.color = '#ef4444';
-              e.currentTarget.style.borderColor = 'rgba(239, 68, 68, 0.35)';
-              e.currentTarget.style.boxShadow = 'none';
-            }}
-          >
-            <X style={{ width: 14, height: 14 }} />
-            <span>Exit Quiz</span>
-          </button>
+          <div style={{ justifySelf: 'end', display: 'flex', justifyContent: 'flex-end' }}>
+            <button
+              onClick={() => setShowExitModal(true)}
+              style={{
+                padding: '0.45rem 1rem',
+                fontSize: '0.82rem',
+                fontWeight: 700,
+                color: '#ef4444',
+                background: 'rgba(239, 68, 68, 0.08)',
+                border: '1.5px solid rgba(239, 68, 68, 0.35)',
+                borderRadius: '20px',
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                whiteSpace: 'nowrap',
+                transition: 'all 0.2s ease'
+              }}
+              onMouseEnter={(e) => {
+                e.currentTarget.style.background = '#ef4444';
+                e.currentTarget.style.color = '#ffffff';
+                e.currentTarget.style.borderColor = '#ef4444';
+                e.currentTarget.style.boxShadow = '0 4px 14px rgba(239, 68, 68, 0.4)';
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.background = 'rgba(239, 68, 68, 0.08)';
+                e.currentTarget.style.color = '#ef4444';
+                e.currentTarget.style.borderColor = 'rgba(239, 68, 68, 0.35)';
+                e.currentTarget.style.boxShadow = 'none';
+              }}
+            >
+              <X style={{ width: 14, height: 14 }} />
+              <span>Exit Quiz</span>
+            </button>
+          </div>
         </div>
 
         {/* Progress Bar */}
@@ -824,10 +842,10 @@ export default function QuizView({ documents = [], onReturnToChat }) {
                 <button
                   className="btn-primary"
                   onClick={() => setShowSubmitModal(true)}
-                  style={{ padding: '0.65rem 1.5rem', fontSize: '0.88rem', fontWeight: 800, background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)', borderColor: '#10b981' }}
+                  style={{ padding: '0.65rem 1.5rem', fontSize: '0.88rem', fontWeight: 800, background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)', borderColor: '#10b981', justifyContent: 'center' }}
                 >
+                  <Check style={{ width: 16, height: 16 }} />
                   <span>Submit Quiz</span>
-                  <Check style={{ width: 16, height: 16, marginLeft: 4 }} />
                 </button>
               ) : (
                 <button
@@ -1099,6 +1117,10 @@ export default function QuizView({ documents = [], onReturnToChat }) {
                   onClick={() => setShowSubmitModal(false)}
                   style={{
                     flex: 1,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    textAlign: 'center',
                     padding: '0.7rem 1rem',
                     fontSize: '0.88rem',
                     fontWeight: 700,
@@ -1115,6 +1137,10 @@ export default function QuizView({ documents = [], onReturnToChat }) {
                   }}
                   style={{
                     flex: 1,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    textAlign: 'center',
                     padding: '0.7rem 1rem',
                     fontSize: '0.88rem',
                     fontWeight: 800,
