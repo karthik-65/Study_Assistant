@@ -5,7 +5,6 @@ import {
   Volume2,
   VolumeX,
   X,
-  Plus,
   Mic,
   MicOff,
   User,
@@ -13,10 +12,9 @@ import {
   FileText,
   BookOpen,
   Copy,
-  Check,
-  Loader2
+  Check
 } from 'lucide-react';
-import { askBackendRAG, uploadDocument, normalizeTextContent } from '../../services/api';
+import { askBackendRAG, normalizeTextContent } from '../../services/api';
 import MarkdownRenderer from './MarkdownRenderer';
 
 export default function ChatView({
@@ -27,14 +25,11 @@ export default function ChatView({
   onAddMessage,
   onClearActiveDoc,
   pendingQuickPrompt,
-  onClearQuickPrompt,
-  onFileUploadSuccess
+  onClearQuickPrompt
 }) {
   const [inputQuery, setInputQuery] = useState('');
   const [loadingSessions, setLoadingSessions] = useState({});
   const isLoading = !!loadingSessions[currentDocKey];
-  const [isUploading, setIsUploading] = useState(false);
-  const [uploadStatus, setUploadStatus] = useState('');
   const [activeSnippetModal, setActiveSnippetModal] = useState(null);
   const [speakingMsgId, setSpeakingMsgId] = useState(null);
   const [isListening, setIsListening] = useState(false);
@@ -43,7 +38,6 @@ export default function ChatView({
 
   const messagesEndRef = useRef(null);
   const scrollContainerRef = useRef(null);
-  const fileInputRef = useRef(null);
 
   const handleVoiceInput = () => {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -223,75 +217,12 @@ export default function ChatView({
     }
   };
 
-  const handleFileUpload = async (event) => {
-    const files = Array.from(event.target.files);
-    if (files.length === 0) return;
-
-    setIsUploading(true);
-    for (const file of files) {
-      setUploadStatus(`Indexing ${file.name}...`);
-      try {
-        const res = await uploadDocument(file, 'General');
-        if (res && res.status === 'success') {
-          const docObj = {
-            doc_id: file.name,
-            title: file.name,
-            subject: 'General',
-            totalPages: res.total_pages || 1,
-            chunks_count: res.chunks_created || 1
-          };
-          const sysMsg = {
-            id: `sys_${Date.now()}`,
-            sender: 'assistant',
-            type: 'doc_indexed',
-            fileData: {
-              name: file.name,
-              chunks: res.chunks_created || 1,
-              pages: res.total_pages || 1
-            },
-            text: `📄 **Document indexed:** \`${file.name}\``,
-            sources: []
-          };
-          if (onAddMessage) onAddMessage(sysMsg, file.name);
-          if (onFileUploadSuccess) onFileUploadSuccess(docObj);
-        }
-      } catch (err) {
-        console.error("Upload error:", err);
-      }
-    }
-    setIsUploading(false);
-    setUploadStatus('');
-    if (fileInputRef.current) fileInputRef.current.value = '';
-  };
-
   const renderInputBar = () => (
     <div style={{
       width: '100%',
       maxWidth: '680px',
       margin: '0 auto'
     }}>
-      {isUploading && (
-        <div
-          title={uploadStatus || 'Indexing document...'}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '0.5rem',
-            fontSize: '0.82rem',
-            color: 'var(--accent-primary)',
-            marginBottom: '0.4rem',
-            justifyContent: 'center',
-            maxWidth: '100%',
-            padding: '0 0.5rem'
-          }}
-        >
-          <Loader2 style={{ width: 14, height: 14, flexShrink: 0, animation: 'spin 0.9s linear infinite' }} />
-          <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            {uploadStatus || 'Indexing document...'}
-          </span>
-        </div>
-      )}
-
       {/* Pill Input Bar with text input, mic icon, -> send button */}
       <div style={{
         display: 'flex',
@@ -300,45 +231,10 @@ export default function ChatView({
         background: 'var(--bg-secondary)',
         border: '2px solid var(--accent-primary)',
         borderRadius: '36px',
-        padding: '0.45rem 0.65rem 0.45rem 0.85rem',
+        padding: '0.45rem 0.65rem 0.45rem 1.15rem',
         boxShadow: '0 8px 25px rgba(99, 102, 241, 0.35), 0 0 20px rgba(99, 102, 241, 0.25)',
         transition: 'all 0.2s ease-in-out'
       }}>
-        {/* Hidden File Input for uploading attachments */}
-        <input
-          type="file"
-          ref={fileInputRef}
-          onChange={handleFileUpload}
-          style={{ display: 'none' }}
-          accept=".pdf,.docx,.txt"
-        />
-        <button
-          onClick={() => fileInputRef.current && fileInputRef.current.click()}
-          title={isUploading ? (uploadStatus || 'Indexing document...') : 'Upload Document (.pdf, .docx, .txt)'}
-          disabled={isUploading}
-          style={{
-            background: 'transparent',
-            border: 'none',
-            color: 'var(--accent-primary)',
-            cursor: isUploading ? 'wait' : 'pointer',
-            padding: '4px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            borderRadius: '50%',
-            opacity: isUploading ? 0.75 : 1,
-            transition: 'transform 0.15s ease'
-          }}
-          onMouseEnter={(e) => e.currentTarget.style.transform = 'scale(1.1)'}
-          onMouseLeave={(e) => e.currentTarget.style.transform = 'scale(1)'}
-        >
-          {isUploading ? (
-            <Loader2 style={{ width: 18, height: 18, animation: 'spin 0.9s linear infinite' }} />
-          ) : (
-            <Plus style={{ width: 18, height: 18 }} />
-          )}
-        </button>
-
         <input
           type="text"
           placeholder={activeDoc ? "Ask any question related to document..." : "Ask any question..."}

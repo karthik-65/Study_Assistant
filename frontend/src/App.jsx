@@ -424,7 +424,6 @@ export default function App() {
               onClearActiveDoc={handleClearActiveDoc}
               pendingQuickPrompt={pendingQuickPrompt}
               onClearQuickPrompt={() => setPendingQuickPrompt(null)}
-              onFileUploadSuccess={handleFileUploadSuccess}
             />
           </div>
 
