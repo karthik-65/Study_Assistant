@@ -29,7 +29,6 @@ from app.auth import (
     hash_password,
     verify_password,
     create_access_token,
-    get_current_user_optional,
     get_current_user_required
 )
 
@@ -226,10 +225,10 @@ MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 async def upload_document(
     file: UploadFile = File(...),
     subject: str = Form("General"),
-    user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)
+    user_payload: Dict[str, Any] = Depends(get_current_user_required)
 ):
     try:
-        user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+        user_id = str(user_payload["sub"])
         content = await file.read()
         if len(content) > MAX_UPLOAD_BYTES:
             raise HTTPException(
@@ -241,13 +240,13 @@ async def upload_document(
         file_hash = hashlib.sha256(content).hexdigest()
         existing_doc = get_document_by_filename_db(filename, user_id=user_id)
         if existing_doc and existing_doc.get("file_hash") == file_hash and existing_doc.get("chunks_count", 0) > 0:
-            rag_store.documents_meta[filename] = {
-                "doc_id": filename,
-                "title": filename,
-                "subject": existing_doc.get("subject") or subject,
-                "totalPages": existing_doc.get("totalPages", 1),
-                "chunks_count": existing_doc.get("chunks_count", 0),
-            }
+            rag_store.set_document_meta(
+                filename=filename,
+                subject=existing_doc.get("subject") or subject,
+                total_pages=existing_doc.get("totalPages", 1),
+                chunks_count=existing_doc.get("chunks_count", 0),
+                user_id=user_id,
+            )
             return {
                 "status": "success",
                 "deduplicated": True,
@@ -290,9 +289,9 @@ async def upload_document(
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/query")
-def query_rag(req: QueryRequest, user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
+def query_rag(req: QueryRequest, user_payload: Dict[str, Any] = Depends(get_current_user_required)):
     try:
-        user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+        user_id = str(user_payload["sub"])
         result = rag_store.run_langchain_rag_chain(
             query=req.query,
             subject_filter=req.subject,
@@ -316,75 +315,72 @@ def query_rag(req: QueryRequest, user_payload: Optional[Dict[str, Any]] = Depend
         raise HTTPException(status_code=500, detail=f"Query processing error: {str(e)}")
 
 @app.get("/api/documents")
-def get_documents(user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+def get_documents(user_payload: Dict[str, Any] = Depends(get_current_user_required)):
+    user_id = str(user_payload["sub"])
     db_docs = get_all_documents_db(user_id=user_id)
-    # If MongoDB returns records, sync/return them
-    if db_docs:
-        return {"documents": db_docs}
-    return {"documents": rag_store.get_documents()}
+    return {"documents": db_docs}
 
 @app.delete("/api/documents/{filename:path}")
-def delete_document(filename: str, user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+def delete_document(filename: str, user_payload: Dict[str, Any] = Depends(get_current_user_required)):
+    user_id = str(user_payload["sub"])
     rag_store.delete_document(filename, user_id=user_id)
     return {"status": "success"}
 
 @app.post("/api/vector_store/rebuild")
-def rebuild_vector_index(user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
+def rebuild_vector_index(user_payload: Dict[str, Any] = Depends(get_current_user_required)):
     """Rebuilds ChromaDB vector index from durable MongoDB source of truth."""
-    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+    user_id = str(user_payload["sub"])
     count = rag_store.rebuild_index_from_db(user_id=user_id)
     return {"status": "success", "indexed_chunks": count}
 
 @app.get("/api/chunks")
-def get_chunks(filename: str, user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+def get_chunks(filename: str, user_payload: Dict[str, Any] = Depends(get_current_user_required)):
+    user_id = str(user_payload["sub"])
     return {"chunks": rag_store.get_chunks_for_document(filename, user_id=user_id)}
 
 @app.get("/api/history")
-def get_history(doc_key: str = "all", user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+def get_history(doc_key: str = "all", user_payload: Dict[str, Any] = Depends(get_current_user_required)):
+    user_id = str(user_payload["sub"])
     messages = get_messages_db(doc_key, user_id=user_id)
     return {"doc_key": doc_key, "messages": messages}
 
 @app.post("/api/history")
-def save_history_msg(req: SaveMessageRequest, user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+def save_history_msg(req: SaveMessageRequest, user_payload: Dict[str, Any] = Depends(get_current_user_required)):
+    user_id = str(user_payload["sub"])
     save_message_db(req.id, req.doc_key, req.sender, req.text, req.sources, req.type, req.fileData, user_id=user_id)
     return {"status": "success"}
 
 @app.post("/api/history/clear")
-def clear_history(req: ClearHistoryRequest, user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+def clear_history(req: ClearHistoryRequest, user_payload: Dict[str, Any] = Depends(get_current_user_required)):
+    user_id = str(user_payload["sub"])
     clear_messages_db(req.doc_key, user_id=user_id)
     return {"status": "success"}
 
 @app.get("/api/open_chats")
-def get_open_chats(user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+def get_open_chats(user_payload: Dict[str, Any] = Depends(get_current_user_required)):
+    user_id = str(user_payload["sub"])
     sessions = get_open_chat_sessions_db(user_id=user_id)
     return {"sessions": sessions}
 
 @app.post("/api/open_chats")
-def save_open_chat(req: OpenChatSessionRequest, user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+def save_open_chat(req: OpenChatSessionRequest, user_payload: Dict[str, Any] = Depends(get_current_user_required)):
+    user_id = str(user_payload["sub"])
     save_open_chat_session_db(req.session_id, req.title, user_id=user_id)
     return {"status": "success"}
 
 @app.delete("/api/open_chats/{session_id}")
-def delete_open_chat(session_id: str, user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+def delete_open_chat(session_id: str, user_payload: Dict[str, Any] = Depends(get_current_user_required)):
+    user_id = str(user_payload["sub"])
     delete_open_chat_session_db(session_id, user_id=user_id)
     return {"status": "success"}
 
 @app.post("/api/quiz/generate")
 def generate_quiz_endpoint(
     req: QuizGenerateRequest,
-    user_payload: Optional[Dict[str, Any]] = Depends(get_current_user_optional),
+    user_payload: Dict[str, Any] = Depends(get_current_user_required),
 ):
     try:
-        user_id = str(user_payload["sub"]) if user_payload and "sub" in user_payload else None
+        user_id = str(user_payload["sub"])
         result = rag_store.generate_quiz(
             filename=req.filename,
             num_questions=req.num_questions or 10,

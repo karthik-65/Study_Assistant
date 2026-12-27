@@ -315,10 +315,9 @@ def _norm_user_id(user_id: Optional[Any]) -> Optional[str]:
 
 
 def _user_filter(user_id: Optional[Any]) -> Dict[str, Any]:
+    """Strictly scope queries to the given user_id (never mixing shared/other users' records)."""
     uid = _norm_user_id(user_id)
-    if uid is not None:
-        return {"$or": [{"user_id": uid}, {"user_id": None}]}
-    return {}
+    return {"user_id": uid}
 
 
 # ----------------- User Management Functions -----------------
@@ -571,7 +570,7 @@ def save_open_chat_session_db(session_id: str, title: str, user_id: Optional[Any
     uid = _norm_user_id(user_id)
     now = datetime.now(timezone.utc)
     db.open_chat_sessions.update_one(
-        {"session_id": session_id},
+        {"session_id": session_id, "user_id": uid},
         {
             "$set": {
                 "user_id": uid,
@@ -596,7 +595,7 @@ def get_open_chat_sessions_db(user_id: Optional[Any] = None) -> List[Dict[str, A
 
     session_ids = [s["session_id"] for s in sessions_docs]
     counts_cursor = db.chat_messages.aggregate([
-        {"$match": {"doc_key": {"$in": session_ids}}},
+        {"$match": {"doc_key": {"$in": session_ids}, **uf}},
         {"$group": {"_id": "$doc_key", "count": {"$sum": 1}}},
     ])
     counts_map = {row["_id"]: row["count"] for row in counts_cursor}
@@ -637,7 +636,7 @@ def save_message_db(
     uid = _norm_user_id(user_id)
     now = datetime.now(timezone.utc)
     db.chat_messages.update_one(
-        {"id": msg_id},
+        {"id": msg_id, "user_id": uid},
         {
             "$set": {
                 "user_id": uid,

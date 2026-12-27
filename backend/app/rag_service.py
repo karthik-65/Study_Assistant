@@ -341,9 +341,8 @@ class ChromaVectorDB:
         if not self.is_available or self.collection.count() == 0:
             return []
 
-        conditions = []
-        if user_id is not None:
-            conditions.append({"user_id": {"$in": [str(user_id), "shared"]}})
+        user_id_str = str(user_id) if user_id is not None else "shared"
+        conditions = [{"user_id": user_id_str}]
         if filename_filter and filename_filter != "all":
             conditions.append({"filename": filename_filter})
 
@@ -389,11 +388,8 @@ class ChromaVectorDB:
         if not self.is_available:
             return
         try:
-            user_id_str = str(user_id) if user_id is not None else None
-            if user_id_str:
-                where_del = {"$and": [{"filename": filename}, {"user_id": user_id_str}]}
-            else:
-                where_del = {"filename": filename}
+            user_id_str = str(user_id) if user_id is not None else "shared"
+            where_del = {"$and": [{"filename": filename}, {"user_id": user_id_str}]}
 
             existing = self.collection.get(where=where_del)
             if existing and existing.get("ids"):
@@ -413,7 +409,7 @@ class LangChainRAGStore:
     - Resolves deictic shortcuts ('here', 'in here', 'this', 'above') so short intuitive prompts work effortlessly!
     """
     def __init__(self):
-        self.documents_meta: Dict[str, Dict[str, Any]] = {}
+        self.documents_meta: Dict[Tuple[Optional[str], str], Dict[str, Any]] = {}
         self.processor = DocumentProcessor()
         api_key = (
             os.getenv("GEMINI_API_KEY", "").strip() or
@@ -424,27 +420,29 @@ class LangChainRAGStore:
         self.chroma_db = ChromaVectorDB()
         self.load_from_db()
 
+    @staticmethod
+    def _meta_key(filename: str, user_id: Optional[Any] = None) -> Tuple[Optional[str], str]:
+        return (str(user_id) if user_id is not None else None, filename)
+
+    def set_document_meta(
+        self,
+        filename: str,
+        subject: str,
+        total_pages: int,
+        chunks_count: int,
+        user_id: Optional[Any] = None,
+    ):
+        self.documents_meta[self._meta_key(filename, user_id)] = {
+            "doc_id": filename,
+            "title": filename,
+            "subject": subject,
+            "totalPages": total_pages,
+            "chunks_count": chunks_count,
+        }
+
     def load_from_db(self):
-        """Loads lightweight document metadata on startup; ChromaDB rebuilds lazily per document on first query."""
-        try:
-            db_docs = get_all_documents_db()
-            for doc_item in db_docs:
-                filename = doc_item["title"]
-                subject = doc_item["subject"]
-                total_pages = doc_item["totalPages"]
-                chunks_count = doc_item.get("chunks_count", 0)
-
-                self.documents_meta[filename] = {
-                    "doc_id": filename,
-                    "title": filename,
-                    "subject": subject,
-                    "totalPages": total_pages,
-                    "chunks_count": chunks_count
-                }
-            print(f"[VECTOR STORE] Loaded metadata for {len(self.documents_meta)} document(s) (lazy index mode).")
-
-        except Exception as e:
-            print("[VECTOR STORE] Error initializing vector store metadata:", e)
+        """Metadata is loaded lazily per user_id from MongoDB to enforce strict user isolation."""
+        print("[VECTOR STORE] Initialized in lazy per-user index mode.")
 
     def _reembed_document_chunks(self, filename: str, user_id: Optional[Any] = None) -> List[Dict[str, Any]]:
         """Re-compute and persist embeddings for an existing document using the active embedding model."""
@@ -501,13 +499,13 @@ class LangChainRAGStore:
         2. Attempt insertion into ChromaDB index.
         3. If ChromaDB fails, document is still safely persisted in MongoDB, and fallback works!
         """
-        self.documents_meta[filename] = {
-            "doc_id": filename,
-            "title": filename,
-            "subject": subject,
-            "totalPages": total_pages,
-            "chunks_count": len(docs)
-        }
+        self.set_document_meta(
+            filename=filename,
+            subject=subject,
+            total_pages=total_pages,
+            chunks_count=len(docs),
+            user_id=user_id,
+        )
 
         chunk_texts = [d.page_content for d in docs]
         embeddings = self.embedding_manager.embed_documents(chunk_texts)
@@ -531,8 +529,7 @@ class LangChainRAGStore:
 
     def delete_document(self, filename: str, user_id: Optional[Any] = None):
         """Deletes document from both ChromaDB and MongoDB."""
-        if filename in self.documents_meta:
-            del self.documents_meta[filename]
+        self.documents_meta.pop(self._meta_key(filename, user_id), None)
 
         self.chroma_db.delete_document(filename, user_id=user_id)
         delete_document_db(filename, user_id=user_id)
@@ -1000,22 +997,23 @@ class LangChainRAGStore:
         return turns[-max_messages:]
 
     def _get_document_metadata(self, filename: str, user_id: Optional[Any] = None) -> Dict[str, Any]:
-        """Fetch metadata for the active document from cache or MongoDB."""
-        meta = self.documents_meta.get(filename)
+        """Fetch metadata for the active document from per-user cache or MongoDB."""
+        key = self._meta_key(filename, user_id)
+        meta = self.documents_meta.get(key)
         if not meta:
             try:
                 all_docs = get_all_documents_db(user_id=user_id)
                 for doc in all_docs:
                     doc_name = doc.get("title") or doc.get("doc_id")
                     if doc_name:
-                        self.documents_meta[doc_name] = {
-                            "doc_id": doc_name,
-                            "title": doc_name,
-                            "subject": doc.get("subject", "General"),
-                            "totalPages": doc.get("totalPages", 1),
-                            "chunks_count": doc.get("chunks_count", 0),
-                        }
-                meta = self.documents_meta.get(filename)
+                        self.set_document_meta(
+                            filename=doc_name,
+                            subject=doc.get("subject") or "General",
+                            total_pages=doc.get("totalPages", 1),
+                            chunks_count=doc.get("chunks_count", 0),
+                            user_id=user_id,
+                        )
+                meta = self.documents_meta.get(key)
             except Exception as e:
                 print(f"[METADATA LOOKUP NOTICE] Could not load metadata for '{filename}': {e}")
 
@@ -1256,7 +1254,7 @@ class LangChainRAGStore:
         if req_type == "summary" and is_doc_specific:
             return self._generate_document_summary(
                 filename=filename_filter,
-                meta_info=self.documents_meta.get(filename_filter, {}),
+                meta_info=self._get_document_metadata(filename_filter, user_id=user_id),
                 llm=llm,
                 chapter_info=req_details.get("chapter"),
                 user_id=user_id,
@@ -1417,7 +1415,9 @@ class LangChainRAGStore:
                 "retrieved_docs_count": 0
             }
 
-    def get_documents(self) -> List[Dict[str, Any]]:
+    def get_documents(self, user_id: Optional[Any] = None) -> List[Dict[str, Any]]:
+        if user_id is not None:
+            return get_all_documents_db(user_id=user_id)
         return list(self.documents_meta.values())
 
     def get_chunks_for_document(self, filename: str, user_id: Optional[Any] = None) -> List[Dict[str, Any]]:
