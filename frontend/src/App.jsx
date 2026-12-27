@@ -140,9 +140,22 @@ export default function App() {
     let cancelled = false;
     async function loadHistory() {
       if (!currentUser) return;
+      const savedSession = !activeDoc
+        ? openChatSessions.find(s => s.session_id === currentDocKey)
+        : null;
+      const hasSavedOpenHistory = Boolean(
+        savedSession && savedSession.title && savedSession.title !== 'New Chat' && !savedSession.title.startsWith('Open Chat')
+      );
+      if (!activeDoc && !savedSession) {
+        setIsHistoryLoading(false);
+        return;
+      }
+
       const hasCached = Array.isArray(fileChats[currentDocKey]) && fileChats[currentDocKey].length > 0;
-      if (!hasCached) {
+      if (!hasCached && (Boolean(activeDoc) || hasSavedOpenHistory)) {
         setIsHistoryLoading(true);
+      } else {
+        setIsHistoryLoading(false);
       }
       try {
         const history = await fetchChatHistory(currentDocKey);
@@ -162,7 +175,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [currentDocKey, currentUser]);
+  }, [currentDocKey, currentUser, activeDoc]);
 
   const handleAddMessage = async (msg, docKey) => {
     const isFirstUserMsg = !fileChats[docKey] || fileChats[docKey].filter(m => m.sender === 'user').length === 0;
@@ -209,11 +222,18 @@ export default function App() {
   };
 
   const handleClearActiveDoc = () => {
+    setIsHistoryLoading(false);
     setActiveDoc(null);
+    setActiveOpenChatId((prevId) => {
+      const hasMessages = prevId && Array.isArray(fileChats[prevId]) && fileChats[prevId].length > 0;
+      const isSavedSession = prevId && openChatSessions.some(s => s.session_id === prevId);
+      return !prevId || hasMessages || isSavedSession ? `open_${Date.now()}` : prevId;
+    });
     setActiveView('chat');
   };
 
   const handleCreateOpenChat = async () => {
+    setIsHistoryLoading(false);
     if (!activeDoc && activeOpenChatId) {
       const currentMsgs = fileChats[activeOpenChatId] || [];
       const hasUserMsg = currentMsgs.some(m => m.sender === 'user');
@@ -394,7 +414,12 @@ export default function App() {
               activeDoc={activeDoc}
               currentDocKey={currentDocKey}
               messages={currentMessages}
-              isHistoryLoading={isHistoryLoading}
+              isHistoryLoading={isHistoryLoading && (
+                Boolean(activeDoc) ||
+                openChatSessions.some(
+                  s => s.session_id === currentDocKey && s.title && s.title !== 'New Chat' && !s.title.startsWith('Open Chat')
+                )
+              )}
               onAddMessage={handleAddMessage}
               onClearActiveDoc={handleClearActiveDoc}
               pendingQuickPrompt={pendingQuickPrompt}

@@ -39,6 +39,7 @@ export default function ChatView({
   const [speakingMsgId, setSpeakingMsgId] = useState(null);
   const [isListening, setIsListening] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState(null);
+  const [resolvedConsentIds, setResolvedConsentIds] = useState({});
 
   const messagesEndRef = useRef(null);
   const scrollContainerRef = useRef(null);
@@ -163,7 +164,16 @@ export default function ChatView({
     }
   };
 
-  const handleDeclineConsent = () => {
+  const handleAcceptConsent = (msg, msgIndex) => {
+    if (resolvedConsentIds[msg.id]) return;
+    setResolvedConsentIds(prev => ({ ...prev, [msg.id]: 'accepted' }));
+    const fallbackQuery = msgIndex > 0 && messages[msgIndex - 1]?.sender === 'user' ? messages[msgIndex - 1].text : '';
+    handleSend(msg.originalQuery || fallbackQuery || inputQuery, true);
+  };
+
+  const handleDeclineConsent = (msgId) => {
+    if (resolvedConsentIds[msgId]) return;
+    setResolvedConsentIds(prev => ({ ...prev, [msgId]: 'declined' }));
     const docKeyToSend = currentDocKey || (activeDoc ? (activeDoc.title || activeDoc.doc_id) : 'all');
     if (onAddMessage) {
       onAddMessage({
@@ -518,7 +528,7 @@ export default function ChatView({
               borderTopColor: 'var(--accent-primary)',
               animation: 'spin 0.8s linear infinite'
             }} />
-            <span>Loading conversation...</span>
+            <span>Loading chats...</span>
           </div>
         ) : messages.length === 0 && !isLoading ? (
           <div style={{
@@ -549,7 +559,9 @@ export default function ChatView({
           </div>
         ) : (
           <>
-            {messages.map((msg) => (
+            {messages.map((msg, idx) => {
+              const isConsentResolved = Boolean(resolvedConsentIds[msg.id] || idx < messages.length - 1);
+              return (
               <div
                 key={msg.id}
                 style={{
@@ -657,15 +669,17 @@ export default function ChatView({
                     }}>
                       <button
                         className="btn-primary"
+                        disabled={isConsentResolved}
                         style={{ padding: '0.45rem 1rem', fontSize: '0.82rem', borderRadius: '8px' }}
-                        onClick={() => handleSend(msg.originalQuery || inputQuery, true)}
+                        onClick={() => handleAcceptConsent(msg, idx)}
                       >
                         Yes, continue
                       </button>
                       <button
                         className="btn-secondary"
+                        disabled={isConsentResolved}
                         style={{ padding: '0.45rem 1rem', fontSize: '0.82rem', borderRadius: '8px' }}
-                        onClick={handleDeclineConsent}
+                        onClick={() => handleDeclineConsent(msg.id)}
                       >
                         No, thanks
                       </button>
@@ -720,7 +734,8 @@ export default function ChatView({
                   )}
                 </div>
               </div>
-            ))}
+              );
+            })}
 
             {isLoading && (
               <div style={{ display: 'flex', gap: '0.85rem', alignSelf: 'flex-start' }}>

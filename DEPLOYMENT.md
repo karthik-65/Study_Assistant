@@ -131,7 +131,7 @@ docker compose -f docker-compose.cloud.yml up -d --build
 
 ---
 
-## 🚀 Deploying to Render (100% Free Tier)
+## 🚀 Deploying to Render (Free Tier)
 
 Render automatically detects the cloud environment and connects to your external Cloud MongoDB.
 
